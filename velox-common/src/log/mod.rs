@@ -1,4 +1,4 @@
-//! velox-log：velox 共享日志库（BRD 001-addlog / 架构 02 定稿）。
+//! velox-common log 组件：velox 五个运行时二进制共享的日志能力（本地 rotate/等级链/无反馈报告）；crate 归属变更见 ADR 0003。
 //!
 //! 职责：五个运行时二进制统一的日志初始化——
 //! - 等级链解析：`RUST_LOG(非空) > VELOX_*__LOG__LEVEL(已设置) > 文件 [log].level(显式) > warn`，
@@ -31,9 +31,9 @@ use tracing_subscriber::{
     EnvFilter,
 };
 
-use crate::bounded::BoundedMakeWriter;
-use crate::report::{ReportSink, StdReportSink};
-use crate::rotate::{LogPaths, QueueDropState, RotationLimits, SizeRotatingWriter, StdFs};
+use crate::log::bounded::BoundedMakeWriter;
+use crate::log::report::{ReportSink, StdReportSink};
+use crate::log::rotate::{LogPaths, QueueDropState, RotationLimits, SizeRotatingWriter, StdFs};
 
 /// 单文件字节上限（BRD：200 MiB；生产固定，不开放配置）
 pub const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;

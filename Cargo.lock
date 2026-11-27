@@ -178,7 +178,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "velox-log",
+ "velox-common",
 ]
 
 [[package]]
@@ -197,7 +197,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "velox-log",
+ "velox-common",
 ]
 
 [[package]]
@@ -1607,6 +1607,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "velox-common"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "velox-config"
 version = "0.1.0"
 dependencies = [
@@ -1623,18 +1634,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "velox-log",
-]
-
-[[package]]
-name = "velox-log"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
+ "velox-common",
 ]
 
 [[package]]
@@ -1653,7 +1653,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "velox-log",
+ "velox-common",
 ]
 
 [[package]]
@@ -1671,7 +1671,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "velox-log",
+ "velox-common",
 ]
 
 [[package]]

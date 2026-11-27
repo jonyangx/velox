@@ -1,4 +1,4 @@
-//! velox-log 测试（架构 §6，G2-6 定案接口）。
+//! velox-common log 组件测试（架构 02 §6，G2-6 定案接口）。
 //!
 //! 分层：
 //! - 纯逻辑（等级链/语法/常量/截断组装）走注入（EnvInputs/小阈值），不改进程环境；
@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::filter::{resolve_from, validate_strict_level, EnvInputs};
-use crate::report::{ReportEvent, ReportSink, StdReportSink, TestReportSink};
-use crate::rotate::{FileOps, LogPaths, Meta, RotationLimits, SizeRotatingWriter, StdFs};
-use crate::{build_dispatch, BuildOptions, LevelSource, LogConfig};
+use crate::log::filter::{resolve_from, validate_strict_level, EnvInputs};
+use crate::log::report::{ReportEvent, ReportSink, StdReportSink, TestReportSink};
+use crate::log::rotate::{FileOps, LogPaths, Meta, RotationLimits, SizeRotatingWriter, StdFs};
+use crate::log::{build_dispatch, BuildOptions};
+use crate::{LevelSource, LogConfig};
 use crate::{KEEP_FILES, MAX_EVENT_BYTES, MAX_FILE_BYTES, QUEUE_EVENTS};
 
 // ───────────────────────── 临时目录工具（§6.1.4，无 uuid） ─────────────────────────
@@ -33,7 +34,10 @@ impl TempDir {
         let base = std::env::temp_dir();
         loop {
             let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = base.join(format!("velox-log-test-{tag}-{}-{n}", std::process::id()));
+            let p = base.join(format!(
+                "velox-common-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
             match std::fs::create_dir(&p) {
                 Ok(()) => return Self(p),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -284,8 +288,8 @@ fn production_constants_and_injection() {
     assert_eq!(limits.max_bytes, MAX_FILE_BYTES);
     assert_eq!(limits.keep_files, 3);
     // R = min(M, 64KiB)：生产取 64KiB；小阈值注入取 M 本身
-    assert_eq!(crate::rotate::record_cap(MAX_FILE_BYTES), 64 * 1024);
-    assert_eq!(crate::rotate::record_cap(512), 512);
+    assert_eq!(crate::log::rotate::record_cap(MAX_FILE_BYTES), 64 * 1024);
+    assert_eq!(crate::log::rotate::record_cap(512), 512);
     // 注入构造约束（§4.2.2）：max_bytes ≥32、keep=3；生产不开放配置
     assert!(RotationLimits::injected(31, 3).is_err());
     assert!(RotationLimits::injected(1024, 2).is_err());
@@ -298,7 +302,7 @@ fn production_constants_and_injection() {
 #[test]
 fn logconfig_raw_conversion_records_presence() {
     // 整节缺失 → 默认 + file_level_present=false（缺省不得伪装文件来源）
-    let cfg: LogConfig = crate::RawLogConfig {
+    let cfg: LogConfig = crate::log::RawLogConfig {
         dir: None,
         level: None,
     }
@@ -307,7 +311,7 @@ fn logconfig_raw_conversion_records_presence() {
     assert_eq!(cfg.level, "warn");
     assert!(!cfg.file_level_present_present());
     // 部分节：仅 dir
-    let cfg: LogConfig = crate::RawLogConfig {
+    let cfg: LogConfig = crate::log::RawLogConfig {
         dir: Some("/tmp/x".into()),
         level: None,
     }
@@ -316,14 +320,14 @@ fn logconfig_raw_conversion_records_presence() {
     assert_eq!(cfg.level, "warn");
     assert!(!cfg.file_level_present_present());
     // 仅 level：显式出现（空串保留为显式空串，不降级 Default）
-    let cfg: LogConfig = crate::RawLogConfig {
+    let cfg: LogConfig = crate::log::RawLogConfig {
         dir: None,
         level: Some("info".into()),
     }
     .into();
     assert!(cfg.file_level_present_present());
     assert_eq!(cfg.level, "info");
-    let cfg: LogConfig = crate::RawLogConfig {
+    let cfg: LogConfig = crate::log::RawLogConfig {
         dir: None,
         level: Some(String::new()),
     }
@@ -1199,7 +1203,7 @@ fn std_report_sink_rate_limits_by_category() {
         Duration::from_secs(60),
         Box::new(move || *clock_ref.lock().unwrap()),
     );
-    let dir = std::path::PathBuf::from("/tmp/velox-log-rate-test");
+    let dir = std::path::PathBuf::from("/tmp/velox-common-rate-test");
     let mk = |n: u64| ReportEvent::Truncated {
         stem: "s".into(),
         path: dir.clone(),
@@ -1436,7 +1440,7 @@ fn live_rotation_concurrent() {
         std::process::Command::new(exe)
             .args([
                 "--exact",
-                "tests::fixture_child",
+                "log::tests::fixture_child",
                 "--nocapture",
                 "--test-threads=1",
             ])

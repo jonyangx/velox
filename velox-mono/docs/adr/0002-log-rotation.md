@@ -1,5 +1,7 @@
 # ADR 0002：子系统日志本地文件 rotate（共享 velox-log + 自研硬边界轮转 writer）
 
+> **注记（2026-11-27，log-to-common feature）**：本 ADR 决策时的共享库 crate `velox-log` 已重构为 `velox-common` 的 log 组件（目录 `velox-common/src/log/`，见 ADR 0003）；本 ADR 的 rotate 设计决策（D1～D8）全部仍然有效，仅 crate 归属变更。
+
 - 状态：已接受
 - 日期：2026-11-26
 - 决策人：addlog feature（BRD `velox-mono/docs/brd/001-addlog.md`；架构定稿 `velox-mono/docs/specs/addlog/02-architecture.md`，GATE2 PASS）

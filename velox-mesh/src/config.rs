@@ -1,7 +1,7 @@
 //! 配置加载：TOML 文件（可选）+ 环境变量覆盖（`VELOX_MESH__<SECTION>__<FIELD>`）。
 
 use serde::Deserialize;
-use velox_log::{LogConfig, ResolvedLevel};
+use velox_common::{LogConfig, ResolvedLevel};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -100,13 +100,13 @@ impl Config {
         }
 
         // 日志目录 env 覆盖（沿用非空 env_override 惯例）；level 不经该 helper，
-        // 由 resolve_level 直接读 var_os（保留空串语义，见 velox-log §4.4）
+        // 由 resolve_level 直接读 var_os（保留空串语义，见 velox-common log 组件 §4.4）
         if let Some(v) = env_override("VELOX_MESH__LOG__DIR") {
             cfg.log.dir = v;
         }
         // 等级链解析（addlog）：失败 fail-fast（AC-10），真实配置路径作为文件来源上下文
-        let abs_path = path.map(|p| velox_log::absolutize(std::path::Path::new(p)));
-        cfg.log_level = velox_log::resolve_level(&cfg.log, abs_path.as_deref(), "MESH")?;
+        let abs_path = path.map(|p| velox_common::absolutize(std::path::Path::new(p)));
+        cfg.log_level = velox_common::resolve_level(&cfg.log, abs_path.as_deref(), "MESH")?;
 
         Ok(cfg)
     }

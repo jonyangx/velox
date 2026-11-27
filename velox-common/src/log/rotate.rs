@@ -15,8 +15,8 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
 
-use crate::report::{ReportEvent, ReportSink};
-use crate::{bounded::cap_with_marker, MAX_EVENT_BYTES};
+use crate::log::report::{ReportEvent, ReportSink};
+use crate::{log::bounded::cap_with_marker, MAX_EVENT_BYTES};
 
 /// 单事件上限（= min(M, 64 KiB) 生产口径；测试注入小阈值时取 min(M, 64 KiB)）
 pub(crate) fn record_cap(max_bytes: u64) -> usize {
@@ -202,13 +202,13 @@ impl Meta {
 
     #[cfg(not(unix))]
     fn from_std(_m: &std::fs::Metadata) -> Self {
-        panic!("velox-log 仅支持 Unix 平台（NFR-7）")
+        panic!("velox-common log 组件仅支持 Unix 平台（NFR-7）")
     }
 }
 
 // 非 Unix 平台直接拒绝编译（NFR-7：Linux/macOS，不承诺 Windows）
 #[cfg(not(unix))]
-compile_error!("velox-log 仅支持 Unix 平台（NFR-7：Linux/macOS），不承诺 Windows");
+compile_error!("velox-common log 组件仅支持 Unix 平台（NFR-7：Linux/macOS），不承诺 Windows");
 
 /// 队列丢弃计数共享状态：NonBlocking 创建完成后 set ErrorCounter，
 /// worker 在每次 write/flush 采样差值 → QueueDropped 事件（§4.3.4）

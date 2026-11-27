@@ -1,6 +1,6 @@
 [package]
-name = "velox-log"
-description = "velox 共享日志库：本地文件 rotate（硬字节上界/固定三文件）+ 等级链解析 + 无反馈运维报告"
+name = "velox-common"
+description = "velox 通用基础库：log 组件（本地文件 rotate/等级链解析/无反馈运维报告），为后续公共组件预留扩展位"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

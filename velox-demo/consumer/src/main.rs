@@ -36,7 +36,7 @@ async fn run() -> anyhow::Result<()> {
     let log_cfg = cfg.log.clone();
     let log_level = cfg.log_level.clone();
     let _log_guard = tokio::task::spawn_blocking(move || {
-        velox_log::init(env!("CARGO_PKG_NAME"), &log_cfg, &log_level)
+        velox_common::init(env!("CARGO_PKG_NAME"), &log_cfg, &log_level)
     })
     .await
     .map_err(|e| anyhow::anyhow!("日志初始化任务失败：{e}"))??;
