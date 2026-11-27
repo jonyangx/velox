@@ -50,13 +50,14 @@ bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-830
 ## 项目记忆（截至 2026-11-27，动态信息，过时请更新）
 
 - **演进阶段**：v0.1 骨架 + v0.2 部分能力已落地（registry 持久化 + watch、config 并发限流 + SQLite 存储、全子系统日志轮转经 velox-common log 组件）；F4 已将 velox-log 重构为通用基础库 velox-common（log 降格为首个组件）。
-- **已完成 feature**（dev-pipeline 验收，工件在 `docs/specs/<slug>/`）：
+- **已完成 feature**（dev-pipeline 验收，工件在 `docs/specs/<slug>/`；2026-11-27 QA 批量复审后全部终态）：
   - F1 addlog（DONE）：velox-log 共享库 + 五个运行时二进制接入；
-  - F2 registry-persistence-watch（CONDITIONAL-DONE，留痕未闭项交上游）；
-  - F3 instance-concurrency-limit（CONDITIONAL-DONE，留痕未闭项交上游）；
+  - F2 registry-persistence-watch（CONDITIONAL-DONE，终态维持）：唯一结转遗留 = AC-13 register/deregister 写穿裁决交上游（有效测量比值 9.444/11.808>2，属写穿语义与端点阈值的需求侧张力，处置后 GATE3 复核）；
+  - F3 instance-concurrency-limit（DONE）：C1/C2 闭合；
   - F4 log-to-common（DONE）：velox-log 重构为 velox-common（log 降格为组件，28 例随迁测试全绿、行为零回退），主实现 `ce84974`。
+- **遗留修复流 demo-hygiene**（PASS 留痕）：QA-1/QA-2/BUG-A1 全闭合——demo-consumer `defaults_match_contract` flaky 已由 `434f0c1` env 清理夹具根治、验收脚本跨轮 registry 残留已由 `46e1a84` 修复。
 - **在途**：无。
-- **已知既有问题**：无未处置项（demo-consumer `defaults_match_contract` flaky 已由 `434f0c1` env 清理夹具根治；`velox-config/src/limit.rs` 历史 rustfmt 工作树改动已随 e1a8738 远程合并消解）。
+- **已知既有问题**：唯一结转未处置项 = F2 的 AC-13 register/deregister 写穿裁决（见上，交上游，处置后 GATE3 复核）；其余已处置（`velox-config/src/limit.rs` 历史 rustfmt 工作树改动已随 e1a8738 远程合并消解；demo flaky 与验收脚本跨轮残留见 demo-hygiene 修复流，均已闭合）。
 - **职责边界变更流程**：先改 `docs/subsystems.md` 并提交 ADR，再动代码。禁止静默偏离规范。
 
 ## 更多文档
@@ -88,15 +89,16 @@ velox 的知识中枢与工程入口，**非 crate、无运行时代码**。是�
 1. `docs/specs/_pipeline-state.md` 由 dev-pipeline **自动维护**，**禁止手改、禁止提交**；
 2. `docs/brd/` 未跟踪内容不入库；
 3. 修改本目录文档时保持与代码事实同步 —— 文档宣称的行为（API、配置、日志语义）必须与实现一致，或注明所属版本；
-4. 新增 ADR 编号顺延（下一个为 0003），格式参照 `docs/adr/0002-log-rotation.md`（背景/决策/理由/后果/备选已否决）；
+4. 新增 ADR 编号顺延（下一个为 0005），格式参照 `docs/adr/0002-log-rotation.md`（背景/决策/理由/后果/备选已否决）；
 5. 本目录不新增任何可编译代码或运行时配置。
 
 ### 目录记忆（截至 2026-11-27，动态信息，过时请更新）
 
-- feature 工件现状：
+- feature 工件现状（2026-11-27 QA 批量复审后终态）：
   - `specs/addlog/` 五件套齐全，05-acceptance **PASS**（F1=DONE）；
-  - `specs/registry-persistence-watch/` 五件套齐全，05-acceptance **CONDITIONAL**（F2，放行条件①②③留痕未闭、交上游）；
-  - `specs/instance-concurrency-limit/` 五件套齐全，05-acceptance **CONDITIONAL**（F3，C1 留痕未闭、交上游）；
+  - `specs/registry-persistence-watch/` 五件套齐全，05-acceptance **CONDITIONAL**（F2 终态维持：条件①②④⑤已闭合结清，唯一结转=AC-13 register/deregister 写穿裁决交上游，处置后 GATE3 复核）；
+  - `specs/instance-concurrency-limit/` 五件套齐全，05-acceptance **DONE**（F3 终态：C1/C2 闭合）；
   - `specs/log-to-common/` 七件套齐全（五件套 + 01/02 评审记录），05-acceptance **PASS**（F4=DONE，终验覆盖 `ce84974`）；
+  - `specs/demo-hygiene/` 新增 04+05 两件（遗留修复流留痕，无 01-03 工件），05-acceptance **PASS**（QA-1/QA-2/BUG-A1 全闭合：demo flaky 由 `434f0c1` 根治、验收脚本跨轮 registry 残留由 `46e1a84` 修复）；
 - 上述 04/05 报告已随 docs 收口提交 `cf75e33` 入库；提交区间与裁决细节见 `_pipeline-state.md`（只读）；
 - 文档引用 velox-log 的位置同步已完成：ADR-0002 顶部注记指向 ADR-0003；development.md 与 subsystems.md 活文档零 velox-log 残留（2026-11-27 核实）。
