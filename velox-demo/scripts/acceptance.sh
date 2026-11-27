@@ -16,6 +16,7 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"/scripts/commo
 
 # ---- 依赖检查 ----
 command -v curl >/dev/null 2>&1 || die "未找到 curl，请先安装（apt/dnf install curl 或 brew install curl）"
+command -v lsof >/dev/null 2>&1 || die "未找到 lsof（端口预检依赖）"
 command -v jq   >/dev/null 2>&1 || die "未找到 jq（JSON 断言依赖它）：apt/dnf install jq 或 brew install jq"
 
 # ---- 常量（端口规划见 velox-mono/docs/architecture.md §5） ----
@@ -87,7 +88,7 @@ start_demo() {  # $1 运行名（.run/<名>.pid + logs/<名>.log） $2 二进制
   info "启动 $name（覆盖：$*）..."
   # addlog：进程自身写日志（默认 logs/<bin>.log），脚本不再创建副本；
   # stderr 匿名管道直达调用端（启动失败/运维报告可见）
-  nohup env "$@" "$BUILD_BIN/$bin" "$cfg" </dev/null >/dev/null 2> >(trap '' HUP; exec cat >&2) &
+  ( cd "$ACCEPTANCE_RUNTIME" && exec env "$@" "$BUILD_BIN/$bin" "$VELOX_ROOT/$cfg" ) </dev/null >/dev/null 2> >(exec cat >&2) &
   echo $! >"$pidfile"
 }
 
@@ -97,21 +98,29 @@ cleanup() {
   trap - EXIT
   info "收尾：清理 demo 进程与 velox 子系统..."
   local name pidfile pid
-  for name in demo-provider-2 demo-consumer demo-provider; do
+  for name in demo-provider-2 demo-consumer demo-provider velox-mesh velox-config velox-registry; do
     pidfile="$VELOX_RUN_DIR/$name.pid"
     if [[ -f "$pidfile" ]]; then
       pid="$(cat "$pidfile" 2>/dev/null || true)"
-      [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null || true
+      if [[ -n "$pid" ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+        for _ in {1..50}; do
+          kill -0 "$pid" 2>/dev/null || break
+          sleep 0.1
+        done
+        kill -9 "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+      fi
       rm -f "$pidfile"
     fi
   done
-  scripts/run.sh stop || true
   # 清除验收期间写穿/持久化落盘的配置状态（velox-config data_dir=./data），
   # 给仓库留下干净树（data/ 目录保留）：旧写穿布局 demo.json + SQLite 库及 -wal/-shm 伴生
-  rm -f "$VELOX_ROOT/data/demo.json" \
-        "$VELOX_ROOT/data/velox-config.db" \
-        "$VELOX_ROOT/data/velox-config.db-wal" \
-        "$VELOX_ROOT/data/velox-config.db-shm"
+  rm -f "$ACCEPTANCE_RUNTIME/data/demo.json" \
+        "$ACCEPTANCE_RUNTIME/data/velox-config.db" \
+        "$ACCEPTANCE_RUNTIME/data/velox-config.db-wal" \
+        "$ACCEPTANCE_RUNTIME/data/velox-config.db-shm"
+  rm -rf "$ACCEPTANCE_RUNTIME"
   exit "$rc"
 }
 
@@ -119,17 +128,10 @@ cleanup() {
 info "步骤 0：前置检查（固定端口 8100/8101/8200/8300/9000/9001/9100 必须空闲）"
 [[ -f "$VELOX_ROOT/$PROV_CFG" ]] || die "缺少配置 $PROV_CFG（应由 demo 服务实现提供）"
 [[ -f "$VELOX_ROOT/$CONS_CFG" ]] || die "缺少配置 $CONS_CFG（应由 demo 服务实现提供）"
-# velox-config 落盘（data_dir=./data）：清除上一轮验收持久化的模板
-# （旧写穿布局 demo.json；e1a8738 起为 SQLite 库 velox-config.db 及 -wal/-shm 伴生），
-# 保证每轮验收都从内置模板（builtin）起步；data/ 目录本身保留
-rm -f "$VELOX_ROOT/data/demo.json" \
-      "$VELOX_ROOT/data/velox-config.db" \
-      "$VELOX_ROOT/data/velox-config.db-wal" \
-      "$VELOX_ROOT/data/velox-config.db-shm"
 bad_ports=()
 for p in 8100 8101 8200 8300 9000 9001 9100; do
   # 无 -f：任意 HTTP 响应（含 404）即视为端口被占用
-  if curl -s -m 1 -o /dev/null "http://127.0.0.1:$p/" 2>/dev/null; then
+  if lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
     bad_ports+=("$p")
   fi
 done
@@ -144,13 +146,38 @@ cargo build --quiet -p demo-provider -p demo-consumer
 [[ -x "$BUILD_BIN/demo-consumer" ]] || die "缺少 $BUILD_BIN/demo-consumer"
 ok "编译完成"
 
+# BUG-A1：每轮独占临时 cwd，registry JSON 与 config SQLite 均不读写用户运行数据。
+# pid/log 路径同样隔离；只停止本轮记录的 PID，不调用会读取用户 .run 的 run.sh。
+ACCEPTANCE_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/velox-demo-acceptance.XXXXXXXX")"
+VELOX_RUN_DIR="$ACCEPTANCE_RUNTIME/.run"
+VELOX_LOG_DIR="$ACCEPTANCE_RUNTIME/logs"
+mkdir -p "$ACCEPTANCE_RUNTIME/data" "$VELOX_RUN_DIR" "$VELOX_LOG_DIR"
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+info "本轮隔离运行目录：$ACCEPTANCE_RUNTIME"
+# 隔离运行目录每轮由 mktemp 新建，config 必然从内置模板（builtin）起步；
+# 兜底清理保留 QA-1 语义（旧写穿 demo.json / SQLite 库及 -wal/-shm 伴生），
+# 防 ACCEPTANCE_RUNTIME 意外复用导致的跨轮残留
+rm -f "$ACCEPTANCE_RUNTIME/data/demo.json" \
+      "$ACCEPTANCE_RUNTIME/data/velox-config.db" \
+      "$ACCEPTANCE_RUNTIME/data/velox-config.db-wal" \
+      "$ACCEPTANCE_RUNTIME/data/velox-config.db-shm"
+
+export VELOX_REGISTRY__PERSISTENCE__DATA_DIR="$ACCEPTANCE_RUNTIME/data"
+export VELOX_CONFIG__STORAGE__DATA_DIR="$ACCEPTANCE_RUNTIME/data"
+for crate in REGISTRY CONFIG MESH PROVIDER CONSUMER; do
+  export "VELOX_${crate}__LOG__DIR=$VELOX_LOG_DIR"
+done
 
 # ---- 步骤 2：短 TTL 启动 core 三件套（registry(:8300) → config(:8200) → mesh(:8100)） ----
 info "步骤 2/5：短 TTL 启动 velox 子系统（heartbeat_ttl=6s / sweep=2s，仅限验收环境）..."
 export VELOX_REGISTRY__REGISTRY__HEARTBEAT_TTL_SECS=6
 export VELOX_REGISTRY__REGISTRY__SWEEP_INTERVAL_SECS=2
-scripts/run.sh start
+for crate in velox-registry velox-config velox-mesh; do
+  start_demo "$crate" "$crate" "$crate/config/$crate.toml"
+  wait_healthz "$crate" || die "$crate 未就绪"
+done
 
 # ---- 步骤 3：启动 demo 两服务（心跳 2s，加快注册/剔除收敛） ----
 info "步骤 3/5：启动 demo-provider(:9000) 与 demo-consumer(:9100)..."
