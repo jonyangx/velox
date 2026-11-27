@@ -36,6 +36,17 @@ trap cleanup EXIT
 command -v curl >/dev/null || die "未找到 curl"
 command -v jq >/dev/null || die "未找到 jq（JSON 断言依赖）"
 command -v cargo >/dev/null || die "未找到 cargo"
+command -v lsof >/dev/null || die "未找到 lsof（端口占用预检依赖）"
+
+# BUG-3 修复：隔离端口占用预检——外来进程占用 18300/18200 会使脚本静默误测
+# （实录：孤儿进程占 18300 → 脚本自身 registry 绑定失败退出、wait_healthz
+# 误命中孤儿 → 注册 500 误判）。启动前显式检出 LISTEN 即报错退出。
+for p in "$REG_PORT" "$CFG_PORT"; do
+  if lsof -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
+    die "隔离端口 $p 已被占用（lsof 检出 LISTEN）：请先清理占用进程（pgrep -fl velox）再运行"
+  fi
+done
+info "端口预检通过：$REG_PORT/$CFG_PORT 空闲"
 
 info "构建（cargo build -p velox-registry -p velox-config）..."
 cargo build --quiet -p velox-registry -p velox-config
@@ -92,7 +103,7 @@ PIDS=""
 PID=$(start_registry "$A_DIR" 60 2 a1)
 PIDS="$PID"
 wait_healthz "$REG_URL" 15 || die "A：registry 未就绪"
-# 端口占用预检已并入 wait_healthz 失败路径；若 18300 被占则此处失败并提示
+# 端口占用已由脚本头部 lsof 预检拦截（BUG-3 修复）
 A_RESP=$(curl -fsS -X POST -H 'content-type: application/json' \
   -d '{"address":"172.17.0.2","port":9000,"metadata":{"v":"e2e"}}' \
   "$REG_URL/api/v1/registry/services/svc-a/instances") || die "A：注册失败"
@@ -212,9 +223,10 @@ STEP="D"
 info "── 场景 D：与 velox-config 同 cwd 隔离（TC-37b，config 零修改）──"
 D_CWD="$ISO_ROOT/d-cwd"
 mkdir -p "$D_CWD"
-( cd "$D_CWD" && VELOX_REGISTRY__SERVER__ADDR="127.0.0.1:$REG_PORT" \
+( cd "$D_CWD" && exec env VELOX_REGISTRY__SERVER__ADDR="127.0.0.1:$REG_PORT" \
   VELOX_REGISTRY__PERSISTENCE__DATA_DIR="./data" \
-  nohup "$REG_BIN" >>"$ISO_ROOT/d-registry.log" 2>&1 & echo $! >"$ISO_ROOT/d-reg.pid" )
+  "$REG_BIN" ) >>"$ISO_ROOT/d-registry.log" 2>&1 &
+echo $! >"$ISO_ROOT/d-reg.pid"
 REG_PID=$(cat "$ISO_ROOT/d-reg.pid")
 PIDS="$REG_PID"
 wait_healthz "$REG_URL" 15 || die "D：registry 未就绪"
@@ -224,8 +236,9 @@ curl -fsS -X POST -H 'content-type: application/json' \
 REG_SNAP="$D_CWD/data/registry/registry-state.json"
 [[ -f "$REG_SNAP" ]] || die "D：快照未落在 ./data/registry/（G2-5 布局）"
 
-( cd "$D_CWD" && VELOX_CONFIG__SERVER__ADDR="127.0.0.1:$CFG_PORT" \
-  nohup "$CFG_BIN" >>"$ISO_ROOT/d-config.log" 2>&1 & echo $! >"$ISO_ROOT/d-cfg.pid" )
+( cd "$D_CWD" && exec env VELOX_CONFIG__SERVER__ADDR="127.0.0.1:$CFG_PORT" \
+  "$CFG_BIN" ) >>"$ISO_ROOT/d-config.log" 2>&1 &
+echo $! >"$ISO_ROOT/d-cfg.pid"
 CFG_PID=$(cat "$ISO_ROOT/d-cfg.pid")
 PIDS="$REG_PID $CFG_PID"
 D_DEADLINE=$((SECONDS + 15))
@@ -245,16 +258,20 @@ curl -fsS -X PUT -H 'content-type: application/json' -d '{"fake":true}' \
   "$CFG_URL/api/v1/config/registry-state/key1" >/dev/null || die "D：config put registry-state 失败"
 [[ "$(jq -c '.services | keys' "$REG_SNAP")" == '["iso-svc"]' ]] \
   || die "D：registry 快照被 config 写入覆盖"
-[[ -f "$D_CWD/data/registry-state.json" ]] || die "D：config 顶层文件未按预期产生（隔离对照不完整）"
+# config 自 e1a8738 起为 SQLite 存储（velox-config.db），不再写穿顶层 {namespace}.json；
+# 对照断言随存储迁移适配：config 侧落盘以 SQLite 库文件存在为准
+[[ -f "$D_CWD/data/velox-config.db" ]] || die "D：config SQLite 库未按预期产生（隔离对照不完整）"
 [[ "$(file_services_json "$REG_SNAP")" != "" ]] || die "D：快照非法"
 
 # 双双重启，数据互不覆盖
 kill -INT "$REG_PID" 2>/dev/null || true; wait_exit "$REG_PID" 5 || kill -9 "$REG_PID" 2>/dev/null || true
 kill -INT "$CFG_PID" 2>/dev/null || true; wait_exit "$CFG_PID" 5 || kill -9 "$CFG_PID" 2>/dev/null || true
-( cd "$D_CWD" && VELOX_REGISTRY__SERVER__ADDR="127.0.0.1:$REG_PORT" \
-  nohup "$REG_BIN" >>"$ISO_ROOT/d-registry.log" 2>&1 & echo $! >"$ISO_ROOT/d-reg.pid" )
-( cd "$D_CWD" && VELOX_CONFIG__SERVER__ADDR="127.0.0.1:$CFG_PORT" \
-  nohup "$CFG_BIN" >>"$ISO_ROOT/d-config.log" 2>&1 & echo $! >"$ISO_ROOT/d-cfg.pid" )
+( cd "$D_CWD" && exec env VELOX_REGISTRY__SERVER__ADDR="127.0.0.1:$REG_PORT" \
+  "$REG_BIN" ) >>"$ISO_ROOT/d-registry.log" 2>&1 &
+echo $! >"$ISO_ROOT/d-reg.pid"
+( cd "$D_CWD" && exec env VELOX_CONFIG__SERVER__ADDR="127.0.0.1:$CFG_PORT" \
+  "$CFG_BIN" ) >>"$ISO_ROOT/d-config.log" 2>&1 &
+echo $! >"$ISO_ROOT/d-cfg.pid"
 REG_PID=$(cat "$ISO_ROOT/d-reg.pid"); CFG_PID=$(cat "$ISO_ROOT/d-cfg.pid")
 PIDS="$REG_PID $CFG_PID"
 wait_healthz "$REG_URL" 15 || die "D：registry 重启失败"
@@ -269,8 +286,10 @@ D_CFG_BACK=$(curl -fsS "$CFG_URL/api/v1/config/normal-ns/key1")
 [[ "$D_CFG_BACK" == '{"k":"v"}' ]] || die "D：config 数据重启后丢失（got: $D_CFG_BACK）"
 D_TOP=$(curl -fsS "$CFG_URL/api/v1/config/registry-state/key1")
 [[ "$D_TOP" == '{"fake":true}' ]] || die "D：config 顶层 registry-state 数据丢失（对照失败）"
-kill -INT "$REG_PID" 2>/dev/null || true; wait_exit "$REG_PID" 5 || true
-kill -INT "$CFG_PID" 2>/dev/null || true; wait_exit "$CFG_PID" 5 || true
+# BUG-3 修复：终局关停加强杀兜底——SIGINT 关停 >5s 时 kill -9 收尾，
+# 不再残留 registry+config 双进程污染后续运行（原 `|| true` 超时即放弃）
+kill -INT "$REG_PID" 2>/dev/null || true; wait_exit "$REG_PID" 5 || kill -9 "$REG_PID" 2>/dev/null || true
+kill -INT "$CFG_PID" 2>/dev/null || true; wait_exit "$CFG_PID" 5 || kill -9 "$CFG_PID" 2>/dev/null || true
 ok "D：同 cwd 隔离成立（config 未装载子目录快照；顶层同名文件互不干扰；双方重启数据完整）"
 
 PIDS=""
