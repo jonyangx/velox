@@ -37,6 +37,7 @@ OP-1 顶层显式再导出（封闭清单 11 项）；OP-2 完全移除无 shim�
 - 正面：通用基础库演进路径就位（组件化布局 + 显式再导出扩展位）；五包 diff 最小（仅 use 行 crate 名替换）；日志行为零回退（能力文件除列明适配外逐字节不变，28 例随迁测试全绿实证）；文件历史经 `git mv` 保留。
 - 负面/取舍：`pub(crate)` 的 crate 边界由 velox-log 变为 velox-common（对五包等外部消费者可见性不变；crate 内部放宽是结构重组固有语义，本期不做 `pub(in crate::log)` 收敛，未来多组件落地时按需收紧并另立 ADR）；tests.rs 夹具字面 `velox-common-test-` 较原字面长 2 字符，一处 `format!` 经 rustfmt 换行（仅布局变化）。
 - 中立：日志文件名/stem、环境变量契约、stderr 行格式、线程名等可观测行为全部不变；ADR 目录现存两个 0002（0002-log-rotation / 0002-config-sqlite-storage，系 e1a8738 远程合并带入的历史撞号），本期顺延取 0003，撞号重编号留待上游处理。
+> 更新（2026-11-27）：0002-config-sqlite-storage 已重编号为 0004，撞号已消解。
 
 ## 参考
 

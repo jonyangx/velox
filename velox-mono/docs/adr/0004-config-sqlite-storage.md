@@ -1,4 +1,4 @@
-# ADR 0002：velox-config 存储改用 SQLite 单文件
+# ADR 0004：velox-config 存储改用 SQLite 单文件
 
 - 状态：已接受
 - 日期：2025-11
