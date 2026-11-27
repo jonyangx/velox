@@ -1,0 +1,102 @@
+# AGENTS.md —— velox 全局 + velox-mono（文档中枢）
+
+> 仓库根 `../AGENTS.md` 仅指向本文件：这里是项目全局上下文（总表、命令、规范、纪律、记忆）的**唯一权威来源**，同时承载 velox-mono 目录自身的工作纪律。进入其他子系统前，另读该子目录自己的 `AGENTS.md`。
+
+## 项目是什么
+
+velox：以 Rust 构建的轻量微服务体系，目标环境为**单机/少量宿主机 + Docker 容器（无 K8s）**。三个核心子系统 + 示例环境 + 共享日志库：
+
+| 目录 | crate | 角色 | 端口 |
+|------|-------|------|------|
+| `../velox-mesh/` | velox-mesh | 服务网关（per-host daemon，数据面） | 8100 数据面 / 8101 管理 |
+| `../velox-config/` | velox-config | 配置中心（唯一权威存储） | 8200 |
+| `../velox-registry/` | velox-registry | 服务注册中心（唯一事实来源） | 8300 |
+| `../velox-demo/` | demo-provider / demo-consumer | 示例与验收环境（非子系统） | 9000 / 9100 |
+| `../velox-common/` | velox-common | 通用基础库（log 组件：rotate + 等级链，非运行时子系统） | — |
+| `velox-mono/`（本目录） | —（非 crate） | 文档中枢：架构、规范、ADR、specs | — |
+
+核心架构决策（详见 `docs/architecture.md`）：mesh 是**宿主机 daemon**（禁止打进业务容器镜像）；控制面（registry/config）与数据面（mesh）分离，控制面短暂不可用时 mesh 用最后快照只读降级；v0.x 全部 HTTP + JSON。
+
+## 常用命令（一律在仓库根执行）
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-8300/9000-9100 端口）
+```
+
+提交前四条 cargo 命令必须全绿（CI 门槛）。端到端联调见 `scripts/run.sh`（start/stop core 三件套）。
+
+## 硬性规范（违反 = 返工，详见 docs/development.md）
+
+1. **依赖只允许声明在根 `Cargo.toml` 的 `[workspace.dependencies]`**，成员 crate 用 `{ workspace = true }` 引用；新增/升级依赖属于架构决策，需说明理由。
+2. **工具链**由 `rust-toolchain.toml` 锁定（workspace MSRV 1.80）；不用其他版本。
+3. **crate 内部布局**：`main.rs` 只做装配（禁业务逻辑）；`api.rs` 只做协议转换（handler 禁直连存储）；领域逻辑独立模块；错误用 thiserror 枚举 + IntoResponse。
+4. **请求路径禁止 `unwrap()`/`expect()`**（启动期配置解析允许带信息的 expect）；async 上下文禁阻塞调用（用 `spawn_blocking`）；后台任务必须有优雅退出通道。
+5. **API**：前缀 `/api/v1/`，健康检查统一 `GET /healthz`，错误响应 `{"code": "<稳定标识>", "message": "..."}`，JSON 字段 snake_case。
+6. **配置**：TOML，环境变量覆盖前缀 `VELOX_<CRATE>__` 双下划线分层；新配置项必须给默认值；生产配置/密码不入库。
+7. **日志**：统一 tracing，默认 `warn`（INFO 默认静默，排障 `RUST_LOG=info`）；文件侧由 velox-common 的 log 组件统一接管（3 份 × 200 MiB 硬上界），**不得自行实现文件日志**。
+8. **文档与注释以中文为主**；代码标识符英文。
+
+## Git 纪律
+
+- Conventional Commits：`<type>(<scope>): <subject>`，scope 取子系统名（mesh/config/registry/mono/log/demo）；
+- 分支：`main` 保护；功能 `feat/<topic>`、修复 `fix/<topic>`、文档 `docs/<topic>`；
+- 一次 PR 只做一件事；架构级改动先补 ADR（`docs/adr/`）再动代码；
+- **不提交**：运行数据（`logs/`、`data/`）、`docs/specs/_pipeline-state.md`（流水线自动维护）、`docs/brd/`（未跟踪内容，不触碰）。
+
+## 项目记忆（截至 2026-11-27，动态信息，过时请更新）
+
+- **演进阶段**：v0.1 骨架 + v0.2 部分能力已落地（registry 持久化 + watch、config 并发限流 + SQLite 存储、全子系统日志轮转经 velox-common log 组件）；F4 已将 velox-log 重构为通用基础库 velox-common（log 降格为首个组件）。
+- **已完成 feature**（dev-pipeline 验收，工件在 `docs/specs/<slug>/`）：
+  - F1 addlog（DONE）：velox-log 共享库 + 五个运行时二进制接入；
+  - F2 registry-persistence-watch（CONDITIONAL-DONE，留痕未闭项交上游）；
+  - F3 instance-concurrency-limit（CONDITIONAL-DONE，留痕未闭项交上游）；
+  - F4 log-to-common（DONE）：velox-log 重构为 velox-common（log 降格为组件，28 例随迁测试全绿、行为零回退），主实现 `ce84974`。
+- **在途**：无。
+- **已知既有问题**：无未处置项（demo-consumer `defaults_match_contract` flaky 已由 `434f0c1` env 清理夹具根治；`velox-config/src/limit.rs` 历史 rustfmt 工作树改动已随 e1a8738 远程合并消解）。
+- **职责边界变更流程**：先改 `docs/subsystems.md` 并提交 ADR，再动代码。禁止静默偏离规范。
+
+## 更多文档
+
+- `../README.md` 与本目录 `README.md` —— 项目入口与文档导航
+- `docs/architecture.md` —— 总体架构（拓扑、数据流、端口规划、技术选型）
+- `docs/subsystems.md` —— 各子系统职责边界（做/不做）
+- `docs/development.md` —— 开发规范全文（编码前必读）
+- `docs/adr/` —— 架构决策记录
+- `scripts/README.md`（仓库根）—— 构建/运行/打包脚本说明
+
+---
+
+## velox-mono 目录自身
+
+### 定位
+
+velox 的知识中枢与工程入口，**非 crate、无运行时代码**。是以下内容的唯一权威来源：
+
+- `docs/architecture.md` —— 总体架构（拓扑、数据流、端口规划、技术选型）
+- `docs/subsystems.md` —— 各子系统职责边界（做/不做表格）；**边界变更必须先改此文档并提交 ADR，再动代码**
+- `docs/development.md` —— 开发规范（编码、API、Git、测试、配置），编码前必读
+- `docs/adr/` —— 架构决策记录（已接受：0001 monorepo 布局、0002 日志轮转）
+- `docs/specs/<slug>/` —— feature 五件套工件：01-requirements（冻结）→ 02-architecture → 03-test-cases → 04-test-report → 05-acceptance
+- `docs/brd/` —— 业务需求原始输入（未跟踪目录，**不入库、不触碰**）
+
+### 目录工作纪律（关键）
+
+1. `docs/specs/_pipeline-state.md` 由 dev-pipeline **自动维护**，**禁止手改、禁止提交**；
+2. `docs/brd/` 未跟踪内容不入库；
+3. 修改本目录文档时保持与代码事实同步 —— 文档宣称的行为（API、配置、日志语义）必须与实现一致，或注明所属版本；
+4. 新增 ADR 编号顺延（下一个为 0003），格式参照 `docs/adr/0002-log-rotation.md`（背景/决策/理由/后果/备选已否决）；
+5. 本目录不新增任何可编译代码或运行时配置。
+
+### 目录记忆（截至 2026-11-27，动态信息，过时请更新）
+
+- feature 工件现状：
+  - `specs/addlog/` 五件套齐全，05-acceptance **PASS**（F1=DONE）；
+  - `specs/registry-persistence-watch/` 五件套齐全，05-acceptance **CONDITIONAL**（F2，放行条件①②③留痕未闭、交上游）；
+  - `specs/instance-concurrency-limit/` 五件套齐全，05-acceptance **CONDITIONAL**（F3，C1 留痕未闭、交上游）；
+  - `specs/log-to-common/` 七件套齐全（五件套 + 01/02 评审记录），05-acceptance **PASS**（F4=DONE，终验覆盖 `ce84974`）；
+- 上述 04/05 报告已随 docs 收口提交 `cf75e33` 入库；提交区间与裁决细节见 `_pipeline-state.md`（只读）；
+- 文档引用 velox-log 的位置同步已完成：ADR-0002 顶部注记指向 ADR-0003；development.md 与 subsystems.md 活文档零 velox-log 残留（2026-11-27 核实）。
