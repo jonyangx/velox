@@ -147,13 +147,19 @@ run_load() { # $1 base_url $2 样本目录 $3 秒数 $4 slots 根目录 $5 阶�
   #   churn 20/s（先注销后补同槽位）→ 每 worker 每 32 tick 一对（0.625/s）。
   for w in $(seq 1 "$CLIENT_CONCURRENCY"); do
   (
-    # worker 局部状态：心跳轮转指针（32 worker 分摊 1000 实例 → 每实例 ~5s 续约）
-    hb_idx=$((w % TOTAL_SLOTS + 1))
+    # BUG-4 修复：心跳目标跨步跳槽——worker w 第 k 次心跳打槽位
+    # ((w-1) + k*CLIENT_CONCURRENCY) mod TOTAL_SLOTS + 1，32 条链并行扫池，
+    # 合计 ~213 心跳/s 均摊 1000 实例（每实例 ~4.7s ≤ 5s 获得续约）。
+    # 原锁步轮转（各 worker 独立 +1）的槽位前沿仅以单 worker 速率推进
+    # （~5-7 槽/s），排位 ~430 之后的实例 TTL60s 内永等不到续约被 sweep
+    # 剪除 → heartbeat 45% 404（v0.1/v0.2 对称 4410/4341），违反 TC-38
+    # 协议前置「稳定心跳池不因 churn 产生预期 404」。
+    hb_idx=$w
     churn_id_file="$slots/churn.d/$w"
     stable="$slots/stable.tsv"
     tick=0
     while (( SECONDS < end )); do
-      # 心跳（主负载）：轮转稳定池
+      # 心跳（主负载）：跨步跳槽轮转稳定池（BUG-4 修复）
       if (( tick % 3 == 0 )); then
         hb_id=$(awk -F'\t' -v i="$hb_idx" 'NR==i{print $2}' "$stable")
         hb_svc=$(( (hb_idx - 1) / INSTANCES_PER_SERVICE + 1 ))
@@ -165,7 +171,7 @@ run_load() { # $1 base_url $2 样本目录 $3 秒数 $4 slots 根目录 $5 阶�
           printf 'heartbeat\t%s\t%s\n' "${out%% *}" \
             "$(awk -v t="${out#* }" 'BEGIN{printf "%d", t*1000}')" >>"$rawdir/samples.tsv"
         fi
-        hb_idx=$(( hb_idx % TOTAL_SLOTS + 1 ))
+        hb_idx=$(( (hb_idx + CLIENT_CONCURRENCY - 1) % TOTAL_SLOTS + 1 ))
       fi
       # 查询：services / instances?healthy=true 交替
       if (( tick % 6 == 0 )); then
