@@ -106,8 +106,12 @@ cleanup() {
     fi
   done
   scripts/run.sh stop || true
-  # 清除验收期间写穿落盘的模板（velox-config data_dir=./data），给仓库留下干净树（data/ 目录保留）
-  rm -f "$VELOX_ROOT/data/demo.json"
+  # 清除验收期间写穿/持久化落盘的配置状态（velox-config data_dir=./data），
+  # 给仓库留下干净树（data/ 目录保留）：旧写穿布局 demo.json + SQLite 库及 -wal/-shm 伴生
+  rm -f "$VELOX_ROOT/data/demo.json" \
+        "$VELOX_ROOT/data/velox-config.db" \
+        "$VELOX_ROOT/data/velox-config.db-wal" \
+        "$VELOX_ROOT/data/velox-config.db-shm"
   exit "$rc"
 }
 
@@ -115,9 +119,13 @@ cleanup() {
 info "步骤 0：前置检查（固定端口 8100/8101/8200/8300/9000/9001/9100 必须空闲）"
 [[ -f "$VELOX_ROOT/$PROV_CFG" ]] || die "缺少配置 $PROV_CFG（应由 demo 服务实现提供）"
 [[ -f "$VELOX_ROOT/$CONS_CFG" ]] || die "缺少配置 $CONS_CFG（应由 demo 服务实现提供）"
-# velox-config 写穿落盘（data_dir=./data）：清除上一轮验收持久化的模板，
+# velox-config 落盘（data_dir=./data）：清除上一轮验收持久化的模板
+# （旧写穿布局 demo.json；e1a8738 起为 SQLite 库 velox-config.db 及 -wal/-shm 伴生），
 # 保证每轮验收都从内置模板（builtin）起步；data/ 目录本身保留
-rm -f "$VELOX_ROOT/data/demo.json"
+rm -f "$VELOX_ROOT/data/demo.json" \
+      "$VELOX_ROOT/data/velox-config.db" \
+      "$VELOX_ROOT/data/velox-config.db-wal" \
+      "$VELOX_ROOT/data/velox-config.db-shm"
 bad_ports=()
 for p in 8100 8101 8200 8300 9000 9001 9100; do
   # 无 -f：任意 HTTP 响应（含 404）即视为端口被占用
