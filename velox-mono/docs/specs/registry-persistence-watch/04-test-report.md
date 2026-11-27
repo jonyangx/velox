@@ -200,3 +200,231 @@ T3 脚本级证据对照 03-test-cases.md：TC-01/02（A）、TC-18b（B，第 1
 - 其余档位无降级：T2 四轮、T3 脚本级、acceptance 均为完整执行；运行数据全部位于系统临时目录（仓库 `.gitignore` 已覆盖 `data/`、`.run/`、`logs/`，本轮未向仓库写入任何运行数据）。
 
 **终验结论重申**：**有条件通过**——`d78061d` 功能与兼容验收全绿（AC-1~12、AC-14；41TC 可执行项全部通过，含脚本级 e2e 与 8 线程并行稳定性）；AC-13 因 BUG-4 记「无法验证」并附 register 写穿延迟风险信号（11×/12×，样本不足）；BUG-3/BUG-4 测试资产缺陷交 DA，AC-13 复测证据交 GATE3 裁决。
+
+
+---
+
+## 8. 放行条件履约终验轮（波次38）
+
+> 工序：F-TA-F / MODE=FINAL；覆盖 HEAD：`eb28fcdb55dc3de15fb98a617a3147df1c0afeb1`（develop）。
+> 独立修复验证对象：`7e5f9a2375537b9480d91b6f4a7cf43c4d158409`（仅 registry-e2e.sh）与 `eb28fcdb55dc3de15fb98a617a3147df1c0afeb1`（仅 registry-perf.sh）；未用 DA 自验代替本轮执行。
+> **结论：放行条件尚未全部履约；AC-13 / TC-38 无法验证。** B1 功能与清理修复验证通过；BUG-4 跨步轮转在本轮已记录心跳中未再出现 404，样本量补足，但 B2 仍不满足冻结规模/负载/预热/原始计时协议，不得判 AC-13 通过，也不得将诊断比值作为有效违约判定。05 的 CONDITIONAL 不因本报告自动解除。
+
+### 8.1 输入、环境、提交关联及串行纪律
+
+完整核读 01（228行）/02 v2（586行）/03（181行，含 TC-38 专项协议）/04（写入前202行，含历史§7）/05（161行，含裁决点A与条件①②③⑤）。本节仅追加，§1～§7 原文按字节保留；05、需求/架构/用例、其他 feature 历史验收均未修改。
+
+- 机器：macOS 27.2.1（26B131）、arm64、Apple M4、10 CPU、32 GiB；rustc/cargo 1.97.1；bash 5.3.20。工具链遵循仓库锁定值。
+- 开工 HEAD 与任务一致；暂存区空；唯一既有跟踪修改为 F3 报告（SHA-256 `e3131690be62695b92dd9bfb9c79501636a41935771c1d0a8b79d07084f8ea73`），另 BRD/流水线状态未跟踪，全部保留。
+- 相对 `d78061d`：registry 的 registry.rs / store.rs / api.rs / error.rs / main.rs 无变化；Cargo.toml 增加共享日志依赖，config.rs 增加日志配置/等级链，lib.rs 将 tracing 初始化改为 velox-common，运行 TOML 增加日志节，属于 addlog/log-to-common。不能称当前产品与 d78061d 全部逐字相同；本轮按当前 HEAD 独立取证，JSON 快照持久化与 watch 主逻辑未变。
+- **绝对串行**：A 完成 consumer×10、workspace、静态门槛与 demo 两轮并恢复运行数据 → B1 端口预检反例与 e2e 两轮、清理并恢复 → B2 两版 release 构建、v0.1预热/采样/停服、v0.2预热/采样/停服。没有交错执行的测试、acceptance/e2e 或 cargo 负载。
+- T0/T2 共用本波 A 在相同 HEAD 的 TA 独立实跑：`cargo test --workspace --no-fail-fast` **143/143**（含 registry **59/59**），exit0、5.652s；`cargo build --workspace --locked`、fmt、clippy 全绿。这是本波新证据，非 DA 自验或旧报告复用，不为 B 重复整套构建/测试。
+- 相关端口均从空闲起步；每阶段 root data/logs/.run 原目录先移至系统临时目录，测试后原样移回并核对逐文件哈希；阶段生成数据另存证据目录。未清理或终止用户进程，未销毁用户数据。
+
+### 8.2 B1：e2e 脚本、端口预检与 SQLite 适配独立实跑
+
+| 场景/命令 | 结果 | 耗时 / exit | 独立证据 |
+|---|---|---|---|
+| 自有 Python socket LISTEN 18300，执行 `bash velox-registry/tests/registry-e2e.sh` | 按预期拒绝，原监听器保持存活；服务启动/构建前退出 | 0.077s / 1（预期） | `B1-port-18300.log`、`.proof.json` |
+| 自有 socket LISTEN 18200，执行同命令 | 按预期拒绝，未误杀监听器 | 0.128s / 1（预期） | `B1-port-18200.log`、`.proof.json` |
+| `bash -x velox-registry/tests/registry-e2e.sh` 第1轮 | A/B/C/D 全 PASS，B 第1次命中 tmp 写窗口 | 4.889s / 0 | `B1-e2e-1.log`（原脚本加 xtrace，不改脚本） |
+| 同命令连续第2轮 | A/B/C/D 全 PASS，B 第1次命中 tmp 写窗口 | 3.717s / 0 | `B1-e2e-2.log` |
+
+- A：SIGKILL 后相同 id 恢复、同 id 心跳 200，两个恢复窗口均 age=0s≤TTL60。
+- B：两轮均首轮命中 tmp 写窗口，正式快照为合法完整 JSON，重启健康；不是将普通 kill 或 tmp 模拟冒充写窗口证据。
+- C：SIGINT 5s内退出、挂起 watch 返回；第1轮文件 heartbeat 从1795751122推进至1795751124，第2轮从1795751127推进至1795751129。
+- D：xtrace 显示 `exec env` 启动与真实 PID 跟踪，终局强杀兜底在位；双方重启后 registry JSON 快照仍含 iso-svc，config SQLite `data/velox-config.db` 存在，普通键及 registry-state namespace 的值均保持。**registry 持久化仍为 JSON；SQLite 是 config 的存储实现。** 原输出“顶层文件互不干扰”是历史脚本文案，本轮实际核验的是 config namespace / SQLite 库与 registry 子目录快照隔离。
+- 两轮结束后18300/18200均无监听、进程快照无服务残留（`B1-after-1/2.*`）；未靠人工杀漏进程后再宣称脚本零残留。未额外故意阻塞SIGINT来覆盖终局kill -9分支，本轮证明正常完整两轮与PID清理符合条件①，强杀兜底以只读代码核对为补充。
+- B1 ISO目录由原脚本自行删除；全过程 stdout/stderr/xtrace（含响应、PID和断言）与 root日志留于证据根，未声称保留脚本已删除的原ISO目录。
+
+### 8.3 B2：两版环境、命令、原始路径与测量有效性
+
+执行命令：`bash velox-registry/tests/registry-perf.sh 120`，**独立执行一轮，不改脚本，不重跑求更好结果**。真实退出码 **1**，总耗时 **338.165s**（含两版构建、填池、预热、采样、汇总与收尾）。B2前已确认无A/B1、workspace test或其他cargo/rustc/服务负载；每2秒保存进程快照并检查HEAD/产品工作树，本轮外部测试/构建干扰记录为 **0**。采样前两版构建均已结束，采样期间没有构建任务。
+
+- 真v0.1：`28c91140dd14a29d25dcbc270b2bb23aeb32b2f0` 经 git archive 导出到 `/tmp/velox-ta-wave38.nKWMoV40/B2-tmp/velox-registry-perf.nVjwIyI6/baseline`，独立 target=`/tmp/velox-ta-wave38.nKWMoV40/B2-tmp/velox-registry-perf.nVjwIyI6/target-v01`；已核无 store.rs / 无 `[persistence]`，不切当前分支。
+- v0.2：当前HEAD，二进制=`/Users/jon/opensource/velox/target/release/velox-registry`。两版均 `cargo build --release --quiet -p velox-registry`，基线另给 `--manifest-path` / 独立 CARGO_TARGET_DIR；同机同release配置。
+- 两版同curl客户端、同32-worker驱动与请求体：稳定槽 address=`10.<svc%250>.<slot%250>.1`、port=`9000+slot`；churn address=`10.<w%250>.99.99`、port7777，空metadata；PUT heartbeat、DELETE对应id、GET services与healthy实例列表。
+- 统一显式 `RUST_LOG=warn`，移除继承的VELOX配置，TTL60/sweep5/flush5；v0.2 persistence=true，v0.1忽略不存在的持久化配置。基线原生tracing与当前共享文件日志实现不同但生效日志级别相同；不得把基线说成有JSON持久化。
+- 端口18401/18402；数据 `/tmp/velox-ta-wave38.nKWMoV40/B2-tmp/velox-registry-perf.nVjwIyI6/data-v01` / `data-v02`；服务stdout/stderr `/tmp/velox-ta-wave38.nKWMoV40/B2-tmp/velox-registry-perf.nVjwIyI6/v01.log` / `v02.log`；当前版文件日志另留 `B2-runtime/logs.generated/`。完整控制台=`/tmp/velox-ta-wave38.nKWMoV40/B2-perf.log`；命令结果=`B2-result.json`；阶段单调时刻=`B2-events.jsonl`；进程监控=`B2-process-monitor.jsonl`。
+- 每版 raw目录=`/tmp/velox-ta-wave38.nKWMoV40/B2-tmp/velox-registry-perf.nVjwIyI6/raw/v01` / `raw/v02`，各含 `samples.tsv` 与 `summary.tsv`；另有warmup原始样本、stable.tsv与churn槽文件。独立复算结果=`/tmp/velox-ta-wave38.nKWMoV40/B2-independent-summary.json`，复算程序=`/tmp/velox-ta-wave38.nKWMoV40/analyze-perf.py`。
+
+| 前提 | 本轮核对 | 判定 |
+|---|---|---|
+| 真v0.1、独立源码/target、当前HEAD、同机release/日志级别/客户端 | 以上实证成立 | 成立 |
+| 固定100服务×10=1000，任意时刻≤1000 | 两版fill均1000稳定槽 + 32 churn槽=**1032**；前32服务实际各11实例，填池后即超限 | **不成立** |
+| 稳定池不参加churn、心跳零404 | 跨步32轮转，不复用churn id；已记录的warmup/采样心跳均无404 | 窄项成立；原始记录无逐请求id/时序，不能证明每实例严格5s |
+| 200/s均匀心跳，查询100/s交替，churn20/s，维持计划负载 | 实际吞吐明显不足，见§8.5；每次操作后sleep而非绝对时刻排程；额外取churn id的GET不入样本 | **不成立** |
+| 并发≤32 | 32 worker，每worker顺序curl，填池顺序执行 | 结构成立 |
+| 预热≥30s | 脚本参数30，但阶段日志单调观察 v0.1=29.086s、v0.2=29.545s；整数SECONDS截止不能证明足额30s | **不成立/不足以确认** |
+| 采样≥60s、各端点≥1000成功样本（含register/deregister） | 实际窗口 v0.1=119.991s、v0.2=120.035s；所有已记录端点成功样本均≥1000 | 成立 |
+| 全部失败/超时/错误另计，所有端点无错误 | 已记录的五类样本全部200，无ERR/超时行；churn后额外GET未记状态/耗时，不能声称“所有实际请求”完整留档 | **记录完整性不成立** |
+| 原始逐请求时序/状态/完整响应耗时，排队另记 | samples.tsv只有endpoint/status/截断整数ms，无请求时刻/id、无计划/实际发起时刻或排队；curl原始小数秒已丢弃 | **不成立** |
+| nearest-rank P99与每项≤2 | 独立按ceil(.99*n)复算一致，但输入精度/负载/规模不合规，比值仅作诊断 | 不能据此判AC-13 |
+
+### 8.4 分端点成功样本/错误、P50/P99与比值（诊断值）
+
+单位ms；P50/P99均由**脚本保留下来的整数毫秒成功样本**nearest-rank复算。下表全部比值均非冻结协议下的有效性能判定，不将无效测量宣布为产品违约或通过。
+
+| 端点 | v0.1成功/错误 | v0.2成功/错误 | v0.1 P50/P99 | v0.2 P50/P99 | P99比值v0.2/v0.1 |
+|---|---|---|---|---|---|
+| heartbeat | 19622 / 0 | 19610 / 0 | 0 / 4 | 0 / 3 | 0.750 |
+| services | 4920 / 0 | 4917 / 0 | 0 / 2 | 0 / 3 | 1.500 |
+| instances_healthy | 4899 / 0 | 4898 / 0 | 0 / 3 | 0 / 2 | 0.667 |
+| register | 1839 / 0 | 1836 / 0 | 0 / 2 | 6 / 13 | 6.500 |
+| deregister | 1839 / 0 | 1836 / 0 | 0 / 2 | 6 / 15 | 7.500 |
+
+P50=0 代表小于1ms被截断，不能解释为零耗时。若出现基线P99=0则比值必须记不可定义；本轮不自行提高基线、加常数或改测量脚本以构造比值。即使某端点诊断比值≤2，也不能消除整体协议缺口；写穿路径比值>2仅保留风险信号，不冒充有效违约结论。
+
+### 8.5 计划与实际吞吐、错误与精度限制
+
+实际吞吐=原始样本总数÷本版采样开始至采样完成的单调观察窗口；阶段时刻来自旁路stdout时间戳，不能替代缺失的逐请求时序/排队记录。
+
+| 端点 | 计划req/s | v0.1实测req/s | v0.2实测req/s |
+|---|---|---|---|
+| heartbeat | 200 | 163.529 | 163.369 |
+| services | 50 | 41.003 | 40.963 |
+| instances_healthy | 50 | 40.828 | 40.805 |
+| register | 20 | 15.326 | 15.296 |
+| deregister | 20 | 15.326 | 15.296 |
+
+查询两类的计划合计100/s，实际合计见上表；每次churn注册之后另做一次未记录的非healthy实例列表GET，不能将其混入“交替两查询端点”的吞吐以补齐计划。客户端维持不了计划负载，按03与本次任务，本轮无效；零404不构成AC-13通过。原始三列样本不足以复算均匀排程、单实例续约间隔、排队与额外GET错误，TA未虚构这些数据。
+
+### 8.6 新发现资产缺口、升级建议与放行条件状态
+
+| 编号 | 级别/对象 | 可复现步骤、期望与实际 | 处置 |
+|---|---|---|---|
+| BUG-5 | 高，性能测试资产 | 在本HEAD运行perf脚本任意合法采样时长：期望100服务×10且≤1000；fill_pool先注册1000稳定槽再注册32个churn槽，日志/槽文件均为1032，超过冻结范围 | DA须在既有1000槽内划分稳定/churn池，不能改产品或扩大规模承诺；本轮仅记录 |
+| BUG-6 | 高，性能负载驱动 | 同命令120：期望均匀200HB/s、100query/s、20churn/s；每worker每tick串行curl/awk/jq后固定sleep.05，实际见§8.5不足计划，且取新id的GET未计入请求表 | DA交付能验证计划/实际时刻的驱动与完整请求统计；不以降低负载或延长相同低负载伪装合规 |
+| BUG-7 | 中，性能证据资产 | 同命令：期望逐请求单调时序、完整响应耗时与排队另记；实际awk printf %d截断ms，仅输出3列，额外GET未留状态，整数SECONDS控制预热不足额 | DA保留高精度原始数据、所有请求/队列与足额单调预热；不得在TA轮私改脚本补数 |
+
+- 条件①：**本轮独立验证通过**，两轮A/B/C/D全PASS、端口预检反例生效、退出无服务残留、SQLite适配成立。
+- 条件②：**部分履约**。跨步轮转旧45%404现象在本轮已记录请求中未再出现，register/deregister样本均≥1000；但200/s与1000实例规模未满足，不能把窄项修复等同全部冻结前提成立。
+- 条件③ / RQ-2 / AC-13：**未闭合，无法验证**。两版独立复跑与诊断比值已交付，正式判据仍被测试资产前提阻断；不更改阈值、基线、写穿持久化语义或AC端点口径。按05裁决点A“修复后仍无法满足协议前置”的分支，建议交DA修测试资产并由GATE3复核/升级，不能静默解除CONDITIONAL。
+- 若后续有效测量仍有register/deregister P99>2，继续按05裁决点B③提交写路径缓解设计或需求侧显式裁决；当前无效数据仅保留写穿延迟风险，不据此安排产品语义修改。
+- 条件④文档归档、⑤mono同步/L2指引补遗属后续docs收口，本轮不写其他文档、不暂存、不提交，不代QA关闭条件。A新BUG-A1及其QA-1未闭合独立列在demo-hygiene报告，不污染已验证registry功能结论。
+- 没有为求绿复跑性能第二轮；没有改src/测试脚本/规格。仅本节与A报告为本任务仓库写入；测试资产缺口属于业务测试结果，不触发CLI切换。
+
+### 8.7 清理、证据完整性与正式标记
+
+B2服务/worker仅在本命令独立进程组内启动，退出后仅对该组做TERM/KILL兜底；18401/18402无监听残留，未终止用户进程。`B2-after.*` / `B2-restored.*`保存清理后现场，`B2-runtime/restored.json`及各阶段before.json记录原data/logs/.run哈希恢复。性能原始目录不删除。F3报告与输入规格指纹保持，历史§1～§7原文未改；全波产品代码与脚本保持稳定。
+
+**业务结论重申：B1通过；TC-38/AC-13无法验证，放行条件未全部履约。** 本轮已实际执行并完整报告，TAF OK仅表示工序完成。
+
+CLI_RESULT role=TA primary=pi actual=pi attempt=1/2 status=OK reason=无 logs=/tmp/velox-ta-wave38.nKWMoV40
+PIPELINE registry-persistence-watch TAF OK
+
+---
+
+## 9. 放行条件履约终验轮·复测（波次40）
+
+> 工序：F-TA-F / MODE=FINAL；覆盖 HEAD：`b2b9a60f786b363cf06f821139f3855896fc5b13`（develop；v0.2 完整 SHA，其后本 feature 无新代码提交）。
+> 独立复测对象：`b2b9a60`（BUG-5/6/7 驱动重构，仅 registry-perf.sh +507/-213）；`7e5f9a2`（BUG-3 修复，仅 registry-e2e.sh，上轮 §8.2 条件①已验证，本轮维持性复核）。
+> DA 自验数值（actual=plan、1202 样本、比值 1.6-1.7 满足与 9.6×/11.5× 超出）仅作方向对照，不采信为裁决证据；以下全部为本轮 TA 独立实跑与独立复算。
+> **结论先行：条件①维持通过；条件②完全履约（BUG-5/6/7 修复验证通过）；条件③/AC-13 有效测量完成——heartbeat/services/healthy 满足（比值 1.462/1.591/1.611 ≤2），register/deregister 有效测量超出（9.444/11.808 >2）→ 按 05 裁决点 B 第③条升级，F2 维持 CONDITIONAL 交 QA 裁决。**
+
+### 9.1 输入核对与串行纪律
+
+- 完整核读：04 §1~§8（写入前 314 行原文保留）、03 §TC-38 冻结协议、05 裁决点 A/B 与放行条件 3；波次38 原始证据目录只读参照。
+- **绝对串行**：A（demo-hygiene 复测 + 用户数据恢复）→ B1（预检反例 + e2e 两轮 + 清理核验）→ B2（性能专项独占执行）。性能测量期间无 acceptance/e2e/全量测试/其他 cargo 负载；B2 开始前 pgrep/lsof 确认无 cargo/rustc/velox 进程、18401/18402 空闲，并以 5 秒间隔进程监控全程佐证（见 §9.3）。
+- 全程不改源码/脚本/规格；git 工作树 B2 前后逐字节一致（`B2-gitstatus-before/after.txt` diff 为空）；F3 报告、BRD、流水线状态未触碰。
+- 机器同 §8：macOS 26B131、arm64、Apple M4、10 CPU、32 GiB；cargo 1.97.1 仓库锁定工具链；`env -u CARGO_TARGET_DIR RUST_LOG=warn`。
+
+### 9.2 B1：e2e 复测（条件①维持复核，7e5f9a2 修复后脚本独立实跑）
+
+| 场景/命令 | 结果 | 耗时 / exit | 独立证据 |
+|---|---|---|---|
+| 自有 Python socket LISTEN 18300，执行 `bash velox-registry/tests/registry-e2e.sh` | 按预期拒绝（`✘ 隔离端口 18300 已被占用`），**原监听器存活未误杀**，服务启动/构建前退出 | 0.158s / 1（预期） | `B1-port-18300.log` + listener 生命周期验证 |
+| 自有 socket LISTEN 18200，同命令 | 按预期拒绝，监听器存活 | 0.190s / 1（预期） | `B1-port-18200.log` |
+| `bash -x velox-registry/tests/registry-e2e.sh` 第 1 轮 | A/B/C/D 全 PASS | 4.116s / 0 | `B1-e2e-1.log` |
+| 同命令紧接第 2 轮 | A/B/C/D 全 PASS | 3.411s / 0 | `B1-e2e-2.log` |
+
+- A：SIGKILL 重启恢复 + 同 id 心跳 200，落盘 age=0s ≤ TTL60（两轮同）。
+- B：两轮均**第 1 轮命中 tmp 写窗口**（tmp 观察 kill -9），正式文件仅旧/新完整，重启恢复正常。
+- C：SIGINT 5s 内退出、挂起 watch 唤醒；第 1 轮落盘心跳 1795757823→1795757825，第 2 轮 1795757827→1795757829。
+- D：同 cwd 隔离成立；xtrace 实证 **SQLite 断言适配**：`[[ -f <iso>/d-cwd/data/velox-config.db ]]` 存在性检查 + namespace JSON 读取（`D_NAMESPACES`）——registry 仍为 JSON 快照、config 仍为 SQLite，互不覆盖，双方重启数据完整。
+- 两轮结束后 18300/18200 无监听、无服务进程残留（`B1-after.*`）；终局强杀兜底 `wait_exit 5 || kill -9`（registry-e2e.sh:291-292）只读核对在位，未主动触发 SIGINT>5s 分支（与 §8.2 同口径，正常路径两轮 + 零残留已证条件①）。
+
+### 9.3 B2：TC-38 正式执行（b2b9a60 驱动，独占单轮）
+
+- 命令：`bash velox-registry/tests/registry-perf.sh`（默认采样 60s，**单轮正式执行，未重跑**）；总耗时 **263.717s**，脚本自身 exit 1（判据未全部满足，见 §9.4）。
+- v0.1 基线：`28c91140dd14a29d25dcbc270b2bb23aeb32b2f0` git archive 导出 + 独立 `target-v01`；基线自证通过（无 store.rs、无 `[persistence]`）。v0.2：当前 HEAD `b2b9a60` release 构建。两版同机/同 release profile/同 curl 兼客户端（32 持久 keep-alive 连接）/同请求体；显式 `RUST_LOG=warn`；端口 18401/18402 预检通过。
+- 原始证据根：`/var/folders/ny/sl3tct6s4p9789fk4xsytd_r0000gn/T/velox-registry-perf.r65D3X9D`（plan/samples/summary/槽位台账/驱动日志/服务日志/基线源码与 target，不删除不提交）；控制台=`B2-perf.log`；独立复算=`B2-independent-verification.json`（证据根下）。
+- **外部干扰核验**：5s 间隔进程监控 52 快照（`B2-process-monitor.jsonl`）——构建仅出现于开头（05:38:12-05:38:17，perf 自身 cargo/rustc），此后至结束仅 perf 自身两版服务进程（v01 pid 92034 `target-v01/release/velox-registry`、v02 pid 92784 `<repo>/target/release/velox-registry`），**外部 cargo/rustc/velox/demo 进程出现次数=0**。
+- 冻结前提逐项核对：
+
+| 冻结前提 | 本轮实测 | 判定 |
+|---|---|---|
+| 真 v0.1 隔离检出/独立 target，当前 HEAD 为 v0.2，同机 release/日志级别/客户端 | §9.3 全部实证 | 成立 |
+| 100 服务×10=1000、任意时刻 ≤1000，980 稳定+20 churn | 槽位台账 `stable.tsv`=980 + `churn.tsv`=20（两版同）；churn 先注销（瞬时 999）后补同槽 | **成立**（BUG-5 修复验证） |
+| HB 200/s 均匀、仅稳定池、每槽 ~4.9s 续约 | 计划 12020 条 @200/s 绝对排程；心跳仅打稳定池 id | 成立 |
+| 查询 100/s 交替 services/healthy | 6010 条 @100/s，k 奇偶交替，各 3005 | 成立 |
+| churn 20 对/s 先注销后补同槽、稳定池不参与 | 2404 条 @20 对/s，同槽对固定同 worker 串行（注册截止=注销后 25ms） | 成立 |
+| 稳定池零预期 404 | heartbeat err=0（两版 12020/12020 全 200） | 成立 |
+| 并发 ≤32 | 32 worker，每 worker 单连接串行 | 成立 |
+| 预热 ≥30s | 实际 60.101s / 60.098s（驱动落档；预热为完整计划重放，见 §9.6 局限①） | 成立 |
+| 采样 ≥60s、register/deregister ≥1000 | 实测窗口 60.099s / 60.100s；1202/1202（两版同） | 成立 |
+| 全部请求零错误 | scheduled 20434 = recorded 20434，dropped=0，errors_total=0（两版） | 成立 |
+| 两版同 plan 重放 | 单一 `raw/plan.tsv`（SHA-256 `3d93020564ca5ccfd4c1b039e9f131aa8d65fc68ae5a46d791ae39721e191fcb`）两版重放，计划条数 12020/3005/3005/1202/1202 | 成立 |
+| 高精度逐请求证据 | monotonic_ns 9 列（worker/endpoint/target/plan/send/done/latency/status/err），完整保留 | 成立（BUG-7 修复验证） |
+| 计划/实际吞吐、排队记录 | 见 §9.5；队列延迟逐请求在案（queue_p50/queue_max） | 成立（BUG-6 修复验证） |
+
+### 9.4 分端点结果与 P99 比值（TA 独立复算，与脚本 summary.json 逐值一致）
+
+单位 ms；Pxx 由原始 samples.tsv latency 列 nearest-rank `ceil(n*q/100)` 独立复算。
+
+| 端点 | v0.1 ok/err | v0.1 P50/P90/P99 | v0.1 P99.9/max | v0.2 ok/err | v0.2 P50/P90/P99 | v0.2 P99.9/max | **P99 比值** | 判定 |
+|---|---|---|---|---|---|---|---|---|
+| heartbeat | 12020/0 | 0.319/0.488/0.732 | 1.387/7.269 | 12020/0 | 0.328/0.528/1.179 | 1.550/4.596 | **1.611** | **满足（≤2）** |
+| services | 3005/0 | 0.335/—/0.795 | —/7.209 | 3005/0 | 0.351/—/1.162 | —/2.570 | **1.462** | **满足（≤2）** |
+| healthy | 3005/0 | 0.341/—/0.773 | —/3.007 | 3005/0 | 0.348/—/1.230 | —/7.743 | **1.591** | **满足（≤2）** |
+| register | 1202/0 | 0.464/0.683/0.963 | 1.874/8.794 | 1202/0 | 7.197/8.260/9.095 | 13.535/14.045 | **9.444** | **超出（>2）** |
+| deregister | 1202/0 | 0.304/0.488/0.749 | 0.867/1.062 | 1202/0 | 7.117/8.085/8.844 | 9.886/14.476 | **11.808** | **超出（>2）** |
+
+- **精度说明**：原始 latency 为 `time.monotonic_ns` 差值（亚微秒精度），samples.tsv 原样保留毫秒浮点，本表按 3 位小数舍入展示；比值由未舍入前的 P99 原值计算后舍入（与脚本一致）。无整数截断（BUG-7 已修）；两版基线 P99 均 >0，比值全部可定义。
+- **复算勘误留痕**：TA 首轮独立复算曾得出偏小值（如 register v0.2 P50=4.865），定位为**复算脚本自身分位数参数单位错误**（把百分数接口当 0-1 小数传入，实际计算了第 7/12 位次序量而非 P50/P99）；以同进程双路解析（解包式 vs 索引式）+ 分位秩核验 + summary.json 对照纠正，最终值与脚本 summary.json **逐值一致**。该错误属 TA 复算工具，不属被测资产；裁决以上述纠正后数值为准。
+- **分布特征（裁决点 B 关联证据）**：v0.2 register/deregister 延迟呈双峰（~4.4-5.2ms 簇与 ~7.1-9.1ms 簇），P99.9 达 13.535/9.886ms、max 14.045/14.476ms；P50 由 v0.1 的 0.464/0.304 升至 7.197/7.117——与 FR-4/AC-4 结构变更写穿落盘（响应完成即文件更新）的同步持久化成本一致，方向与 §7.4 风险信号（d78061d 诊断 P50≈5/P99≈11-12）吻合，本轮为**足样本有效测量下的实值**。
+- heartbeat/services/healthy 三端点满足：v0.2 引入的周期合并刷盘 + watch 通道对读路径/心跳路径无可测回归（比值 1.46-1.61 ≤2）。
+
+### 9.5 计划与实际吞吐（BUG-6 修复验证）
+
+| 端点 | 计划 req/s | v0.1 实测 req/s | v0.2 实测 req/s |
+|---|---|---|---|
+| heartbeat | 200 | 200.0 | 200.0 |
+| services | 50 | 50.01 | 50.01 |
+| healthy | 50 | 50.0 | 50.0 |
+| register | 20 | 20.01 | 20.01 |
+| deregister | 20 | 20.02 | 20.01 |
+
+实际吞吐=成功样本÷逐请求实测完成窗口（§9.3 表）；开环绝对截止排程使两版重放字节相同的计划，**计划与实际吞吐全部达标**——§8.5「客户端维持不了计划负载」的前置缺口已消除。排队另记：v0.2 队列延迟 register p50=3.553/max=9.249ms（不混入请求时延）。
+
+### 9.6 本轮缺陷与局限
+
+**缺陷：无新增**（无 BUG-8…）。BUG-5/6/7 修复验证全部通过：
+
+| 缺陷 | 修复验证 | 证据 |
+|---|---|---|
+| BUG-5（规模越界 1032） | ✔ 980+20=1000 槽台账，两版一致，≤1000 | `raw/{v01,v02}/{stable,churn}.tsv` 行数 980/20 |
+| BUG-6（驱动维持不了计划负载/额外 GET） | ✔ 计划=实际吞吐（§9.5）；无计划外请求（recorded=scheduled=20434） | `B2-independent-verification.json` + samples.tsv 逐请求 |
+| BUG-7（截断毫秒/无时序/预热不足额） | ✔ monotonic_ns 9 列原始值、计划/发起/完成/排队逐请求在案、预热实测 60.1s 落档 | samples.tsv 表头与值域抽查 |
+
+**局限**：
+1. 预热阶段按驱动实现为完整采样计划重放（实测 ~60.1s），满足 ≥30s 冻结下限但非恰好 30s 固定窗——对「预热充分性」只增不减；
+2. 客户端时延定义为 send→done（不含发车前排队），排队延迟按协议另列（queue 列），两版口径一致；
+3. macOS 单机单轮测量，比值结论限于同机同条件对比（协议本身即同机对比口径），未做多轮重复（单轮正式执行为协议允许方式，样本充足无延长必要）;
+4. e2e 终局强杀兜底分支（SIGINT>5s）未主动触发，以只读代码核对补充（同 §8.2 口径）。
+
+### 9.7 条件①②③终局结论与升级建议
+
+| 放行条件 | 终局结论 |
+|---|---|
+| ①BUG-3 修复（e2e 强杀兜底+端口预检） | **维持通过**：预检反例两端口生效且不误杀、两轮 A/B/C/D 全 PASS、零残留（§9.2） |
+| ②BUG-5/6/7 修复（perf 驱动协议前提） | **完全履约**：规模/负载/预热/样本/证据全部达标（§9.3/§9.5） |
+| ③TC-38 复测交付 RQ-2 证据、阈值不降 | **已交付有效证据，AC-13 据实判定：不满足**——hb/services/healthy 满足；register/deregister 比值 9.444/11.808 >2 |
+
+**AC-13 / RQ-2 终局：有效测量完成，判据不满足。** 按 05 §裁决点 B 第③条与任务授权升级：交 DA 做**写路径缓解设计**（如 fsync 策略分级：结构变更响应后异步补 fsync / 组合提交 / 批量合并写穿，不得破坏「注册成功⇒快照可恢复」语义）**或**由需求侧对 AC-13 的 register/deregister 端点口径做显式裁决；两种路径均需 GATE3 复核。**F2 维持 CONDITIONAL，本报告不解除 05 的放行条件清单。** 写穿延迟特征（P50≈7ms 级）如获需求侧接受，应按裁决点 B 处置②接入写盘延迟监控告警。
+
+- 本轮未更改阈值/基线/产品语义；未为择优重跑（单轮正式执行）；未复用 DA 自验数值（方向对照已注明）；demo-hygiene 的 QA-1 结论独立列于其报告，不与本 feature 混杂。
+- §1~§8 原文保留；本轮仅追加本节。
+
+CLI_RESULT role=TA primary=pi actual=pi attempt=1/2 status=OK reason=无 logs=/var/folders/ny/sl3tct6s4p9789fk4xsytd_r0000gn/T/velox-ta-wave40.UeNZ2wdFsT
+PIPELINE registry-persistence-watch TAF OK

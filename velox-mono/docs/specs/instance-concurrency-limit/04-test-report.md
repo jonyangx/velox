@@ -54,7 +54,7 @@
 | TC-18 | 生产 router 装配 / AC-1、2、Q1 | T0 + T3 | **通过** | T0 `api::tests::smoke_router_assembly` 绿；T3 C3 在真实 `api::router(store, 2)` 装配下验证 5 条业务路由共用单一限流入口、饱和时 429、`/healthz` 返回 `200 {"status":"ok","service":"velox-config"}`、放行后业务全部恢复 |
 | TC-19 | SIGINT 优雅退出 / §5 | T3 | **通过** | T3 C7（真实 `velox-config`，N=1）：半包 PUT 占满名额并确认 429 后发送 `SIGINT` → 等待 0.5s 进程仍存活（未强断在途请求）→ 补齐 PUT body 收到 `200 OK` → 进程随后以 `rc=0` 干净退出，`data/ns-grace.json` 持久化完整 |
 | TC-20 | 文档审查与锚点核对 / FR-4、NFR-4、Q5、RQ-B-2 | T2/手工 | **通过** | 逐行核对 `velox-config/config/velox-config.toml:5`（默认 10 + `1..=U` 公式）及 `velox-config/README.md:44,51-53`：覆盖单实例进程级、合法技术域 `1..=U`、超界报错含 `U`、空 env 不覆盖文件、需重启生效、默认 10 行为收紧声明、429 `code=too_many_requests` + `Retry-After: 1`、调优指引、`/healthz` 豁免、默认 `warn` 静默与 `RUST_LOG=info`/`VELOX_CONFIG__LOG__LEVEL=info` 核验前提，无误称速率/集群配额。**锚点行号留痕（RQ-B-2）**：`01-requirements.md` §8 历史引 `README.md:40`，经 addlog 与 4b24a20 更新后实际位置为配置节 `:39`、配置表 `:41-47`（项在 `:44`）、说明与收紧段 `:51-53`，内容全部齐备属实 |
-| TC-21 | 统一回归 / AC-1～7 关联 | T2 + T3 | **本轮常规通过**（统一终验待 F-TA-F 确认） | 已对提交 `4b24a20` 完整执行：受影响套件 23/23、静态三门槛全绿、workspace 129/129（除已知 demo flaky 隔离 11/11 绿）、`acceptance.sh` PASS（27.2s）、TC-15/19 等专项 e2e 全绿；若 `4b24a20` 为最终提交，F-TA-F 终验轮可核对后复核/复用 |
+| TC-21 | 统一回归 / AC-1～7 关联 | T2 + T3 | **通过，已确认复用**（F-TA-F 终验已完成，见 §7） | 已对提交 `4b24a20` 完整执行：受影响套件 23/23、静态三门槛全绿、workspace 129/129（除已知 demo flaky 隔离 11/11 绿）、`acceptance.sh` PASS（27.2s）、TC-15/19 等专项 e2e 全绿；若 `4b24a20` 为最终提交，F-TA-F 终验轮可核对后复核/复用 |
 
 ### 冻结 AC 覆盖汇总
 
@@ -103,3 +103,60 @@
 ## 6. 未执行/无法验证用例及原因
 
 **无**（21/21 条 TC 均已执行并取得明确结论；原 03-test-cases.md 标注的"默认 warn 进程级场景依赖 addlog 合并"因 `a5b75e5` 已入库，本轮全部完整实测通过，无遗留无法验证项）。
+
+
+---
+
+## 7. 终验轮（F-TA-F）
+
+> 覆盖提交：`4b24a20131e88c3bfc7a368cdbf1b2e5eb4ac086`（本 feature 最终代码提交；本次补记核实时仓库 HEAD：`434f0c19d08e6b8accf631af04cdb8b6535d84fa`）；**终验结论：通过**。
+> **终验轮：复用常规轮结果**。本轮为 05-acceptance.md §8 C1 / QA-01 文档闭合轮；仅只读核实与补记，未重新运行任何构建、测试、验收脚本或服务。
+
+### 7.1 环境自检与输入基线
+
+- 分支：`develop`。首次读取 HEAD 为 `63c79b8f752c24ca029e26bc2dfca1fdb048cf82`；核实期间推进至 `04dc9b14ed55144d837b5c07c575f3d1905e0899`，新增 demo 验收脚本修正；随后推进至 `434f0c19d08e6b8accf631af04cdb8b6535d84fa`（demo-consumer 测试夹具修正），两项均已纳入下表。
+- `git rev-parse 4b24a20` 返回完整 SHA `4b24a20131e88c3bfc7a368cdbf1b2e5eb4ac086`；`git merge-base --is-ancestor 4b24a20131e88c3bfc7a368cdbf1b2e5eb4ac086 HEAD` 成功（退出码 0）。
+- 写入前 04 报告为 **105 行**：第 3 行是 F-TA-E 常规轮历史表头，第 57 行 TC-21 尚待终验确认，§1～§6 完整，末节为未执行/无法验证用例；本次保留历史表头及原执行证据，仅更新 TC-21 判定并追加 §7。
+- 输入 SHA-256（修改前）：04 为 `a16f50066e420230fda2e8749a019f5ca5e9cec0784e0ec8ff963c2449e32c4a`；05 为 `c0d618a375b74023ad744dcfd23ac7bb12b280f336a6f082ddfa18bdcd8757ef`。
+- 核实使用 `git log --oneline 4b24a20..HEAD`、提交涉及路径与关键文件 diff、`git status`；写入前无已跟踪文件未提交差异、暂存区无差异。既有未跟踪 AGENTS.md、BRD、流水线状态原样保留。本轮仅写本报告，不暂存、不提交。
+- 写入后复核另见 `velox-demo/consumer/src/config.rs` 出现并发工作树修改；首次“全工作树仅 04 修改”的校验因此未通过。本工序的写入仅涉及 04，未触碰该并发修改；该修改随后由其他任务提交为 `434f0c1`，再次核实时仅本报告有已跟踪未提交改动。最终按报告内容、输入指纹与本工序写入范围核验，不将其他任务的工作树变化归入本轮。
+
+### 7.2 最终代码提交后的历史核实
+
+`git log --oneline 4b24a20..HEAD` 清单（由新到旧，含合并引入的提交）：
+
+| 提交 | 提交说明 | 归属与定性 |
+|---|---|---|
+| `434f0c1` | test(demo): demo-consumer 配置测试以 env 清理夹具根治并行互踩 | demo 测试夹具修正，仅 consumer/src/config.rs 的测试部分；非本 feature 产品代码；本轮未重跑其修复验证 |
+| `04dc9b1` | fix(demo): 验收启动前清理覆盖 velox-config SQLite 持久化 | demo 验收脚本适配 SQLite；仅改 acceptance.sh，非本 feature 产品代码 |
+| `63c79b8` | docs(specs): log-to-common 验收报告（GATE3 PASS）入库 | 其他 feature 文档 |
+| `ccfdf75` | docs(specs): log-to-common 架构 v2、用例 v1 定稿、GATE2 评审记录与测试报告（含终验轮）入库 | 其他 feature 文档 |
+| `ce84974` | refactor(log): velox-log 重构为 velox-common，log 降格为其中一个组件 | log-to-common 产品代码及配套文档；涉及 config 日志导入/初始化，未改并发配置校验、闸门与路由限流装配 |
+| `da16281` | docs(specs): log-to-common 需求 v2 返工与 GATE1 复审记录（PASS） | 其他 feature 文档 |
+| `638f5eb` | merge: 并入 origin/develop（velox-config SQLite 存储迁移） | 合并 SQLite/TTL feature（父提交 8d50993、e1a8738），非本 feature 行为修订 |
+| `8d50993` | docs(specs): log-to-common 需求文档、用例草案与 GATE1 评审记录（GATE1 REWORK） | 其他 feature 文档 |
+| `cf75e33` | docs(specs): 三 feature 交付状态回填；规格文档整体迁移至 velox-mono/docs/specs | 文档收口/路径迁移，含本 feature 工件，无产品代码 |
+| `4b68ebf` | test(log): 修复活体夹具 O_NONBLOCK 继承空读与子进程孤儿泄漏（BUG-1） | addlog 测试夹具修正，仅 velox-log/src/tests.rs，无本 feature 产品代码 |
+| `e1a8738` | Migrate velox-config storage to SQLite and add TTL snapshot cache | 其他 feature 产品代码：SQLite 存储、TTL 缓存及其配置/异步 handler/装配；limit.rs 仅两处格式换行 |
+
+**核实结论：无后续本 feature 产品行为代码提交，最终代码提交仍为 `4b24a20131e88c3bfc7a368cdbf1b2e5eb4ac086`。** 后续存在其他 feature 产品变更，不能将上述清单概括为全部是文档提交。关键文件逐项 diff 显示：limit.rs 仅格式变化；config.rs 增加缓存配置并迁移日志引用，并发上限默认值、合法域、env 优先级与校验未变；api.rs 变化为存储调用异步化及测试构造参数，限流路由装配未变；main.rs 变化为缓存/日志装配，仍将 `cfg.max_concurrent_requests()` 传入 router；error.rs 增加 SQLite 存储错误映射及注释，429 契约未变。因此满足本次 C1 的 feature 提交复用条件；本节证明原 feature 基线的历史终验闭合，不代表在新 HEAD 上重新执行了旧夹具或验证了 SQLite/日志重构 feature。
+
+### 7.3 档位复用记录、命令与结果
+
+复用依据：05-acceptance.md §4 已确认① T2/T3 覆盖最终提交、② workspace 全 crate 与 `--no-fail-fast` 充分、③真进程/真端口 T3 活体充分；结合 §7.2 无后续本 feature 行为代码变化，符合 dev-pipeline.md F-TA-F 的“已含针对本 feature 最终代码提交的 T2+T3 实跑记录 → 仅补终验标记、不重复执行”规则。05 当时“区间为空”的历史快照已由本节实际提交清单补充，未照搬为当前事实。
+
+| 档位 | 终验处理 | 复用的原实跑命令、范围与结果 | 原实跑耗时 / 本轮重跑耗时 |
+|---|---|---|---|
+| T0 | **复用常规轮** | §2/§3：`cargo test -p velox-config` **23/23**；`cargo test -p velox-config -- --test-threads=8` ×3，每轮 **23/23** | 原记录 <1s / 0（未重跑） |
+| T2 | **复用常规轮** | §2/§4：`cargo test --workspace --no-fail-fast` 覆盖当时六 crate，共 **130 例：129 通过 + 1 项既有 demo flaky** `demo_consumer::config::tests::defaults_match_contract`；隔离命令 `cargo test -p demo-consumer -- --test-threads=1` **11/11 全绿**。`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --workspace` 全绿；`bash velox-demo/scripts/acceptance.sh` **PASS，步骤 5/5** | workspace 4.9s；acceptance 27.2s；T2 合计约33s / 0（未重跑） |
+| T3 | **复用常规轮，真进程活体** | §2/§3 C1～C7：真实 `target/debug/velox-config`、隔离 TCP 端口/目录、半包 PUT 夹具；429 立即拒绝及契约、每拒 WARN、零副作用、全局共享、healthz 豁免、404/405、响应/取消释放、竞态零超卖、SIGINT 在途完成且 rc=0，全部通过（含 TC-15/19）。沿用原专项进程/HTTP 夹具实跑记录，不以单测或 demo 脚本替代 | 原记录约6s / 0（未重跑） |
+
+- **降级留痕与局限：无降级。** T0/T2/T3 均为复用已完成的执行，不是免除终验；本轮不新增实跑证据。原 T3 一次性活体夹具的可重复资产增强建议仍按 05 §5.2/§8 留痕。
+- **既有例外保留：** 原 workspace 命令并非 130/130 全绿；defaults_match_contract 仍归属 demo 既有 env 竞态 flaky，隔离 11/11 绿不抹除原始 1 项失败。后续 `434f0c1` 提交说明声称修复该 flaky，本轮仅核对提交范围，未执行或采纳其自验作为本轮实跑证据；原覆盖提交的失败记录照实保留。无本 feature 新增缺陷、无阻塞。
+
+### 7.4 终验结论与正式标记
+
+**通过。** 7/7 冻结 AC、21/21 TC 的原实跑证据充分；最终 feature 提交与后续历史核实完毕，T2 全量及 T3 活体结果已正式确认复用。TC-21 已更新为已确认复用，C1 / QA-01 的终验记录与标记已补齐。05 的 C2 文档归档与后续 QA 闭合由对应责任人处理，本轮未改 05、未提交。
+
+CLI_RESULT role=TA primary=pi actual=pi attempt=1/2 status=OK reason=无 logs=无
+PIPELINE instance-concurrency-limit TAF OK
