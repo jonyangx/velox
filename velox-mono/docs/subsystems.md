@@ -149,7 +149,7 @@ v0.1 SQLite 存储 + TTL 读缓存 → v0.2 长轮询监听 + 版本号/etag（`
                        └───────────┘                   └──────────┘
 ```
 
-### API 概览（v0.1）
+### API 概览（v0.2，含 watch 长轮询）
 
 ```
 GET    /healthz                                              # 健康检查
@@ -158,6 +158,8 @@ PUT    /api/v1/registry/services/{name}/instances/{id}/heartbeat  # 心跳续约
 DELETE /api/v1/registry/services/{name}/instances/{id}       # 注销
 GET    /api/v1/registry/services                             # 服务名列表
 GET    /api/v1/registry/services/{name}/instances            # 实例列表（?healthy=true 过滤）
+GET    /api/v1/registry/watch?index={n}&timeout_secs={t}     # watch 长轮询（v0.2）：index 相等挂起等变更/超时 200；
+                                                              # 不等立即回快照并以响应内 index 纠正（缺省 30s、上限 300s）
 ```
 
 ### 关键配置
@@ -169,6 +171,14 @@ addr = "0.0.0.0:8300"
 [registry]
 heartbeat_ttl_secs   = 30   # 心跳超时阈值
 sweep_interval_secs  = 5    # 后台剔除扫描周期
+
+# 快照持久化（v0.2，默认开启；关闭为排障逃生门）：
+# 注册/注销写穿（失败 500 persist_failed），心跳置脏、按周期合并刷盘；
+# 启动接客前从 <data_dir>/registry/registry-state.json 恢复并按 TTL 丢弃超时实例
+[persistence]
+enabled             = true
+data_dir            = "./data"
+flush_interval_secs = 5    # 须 ≥1 且 < heartbeat_ttl_secs，否则启动 fail-fast
 
 # 子系统日志（addlog）：进程内轮转，3 份 × 200 MiB；默认 warn
 [log]
