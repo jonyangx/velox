@@ -53,6 +53,72 @@ GET   /api/v1/mesh/status           # 运行状态（uptime / 快照年龄 / 实
 curl localhost:8100/proxy/demo/api/v1/ping
 ```
 
+## 调用链路探测（trace staining）
+
+对数据面 `/proxy/{service}[/...]` 请求携带探测标记头即进入**探测模式**：mesh 完整模拟
+一次真实调用的链路决策（路由匹配 → 服务发现 → 负载均衡 → 目标 URL 构造），**不向上游
+发送任何真实业务请求**，并以 HTTP 200 + JSON 报告返回结论；链路每一步打印一条带固定
+关键字与 `probe_id` 的 INFO 日志，可 grep 还原完整链路。
+
+### 触发方式
+
+```
+curl -H "X-Velox-Trace-Probe: 1" localhost:8100/proxy/demo/api/v1/ping
+```
+
+- 仅头值**精确等于 `1`** 触发；头缺失、为 `0` 或其他任意值 → 完全按既有普通转发语义
+  处理（行为零变化，该头会随既有转发透传上游——属既有透传行为范畴，此头仅对 mesh 有意义）。
+- 探测结果恒为 `200 + JSON 报告`（异常链路也是 200，结论在 `result` 字段，不产生 5xx）；
+  探测是只读模拟，不推进负载均衡轮询游标、不改共享状态、不调用 registry/config 控制面。
+
+### 报告结构（v0.x，字段只增不删）
+
+```json
+{
+  "probe_id": "0b9e…",            // 本次探测唯一 id（uuid v4），日志串联键
+  "result": "ok",                  // ok | no_such_service | no_healthy_instance
+  "snapshot_age_secs": 3,          // 所用快照年龄（秒）；null = 快照从未成功拉取
+  "request": {
+    "method": "GET",
+    "path": "/proxy/demo/api/v1/ping",
+    "query": "a=1",                // 原样呈现（内网调试定位）
+    "forwarded_header_names": ["accept"]   // 将被转发的头名（过滤 hop-by-hop；只记名永不记值）
+  },
+  "steps": [                       // 成功 4 步；异常 2 步（终止于服务发现步）
+    { "step": "route_match", "service": "demo", "method": "GET", "sub_path": "/api/v1/ping" },
+    { "step": "service_discovery", "found": true, "healthy_instances": 1 },
+    { "step": "load_balance", "strategy": "round_robin", "preview": true,
+      "selected": { "instance_id": "…", "address": "10.0.0.1", "port": 9000 } },
+    { "step": "target_url", "url": "http://10.0.0.1:9000/api/v1/ping?a=1" }
+  ]
+}
+```
+
+### 染色日志与 grep 手册
+
+链路每步一条 INFO 事件（成功 5 条：四步 + `probe_complete` 收束；异常 3 条），行文本以
+**固定编译期常量 `[vx-probe]`** 开头，且每条带 `probe_id` 结构化字段。默认日志级别
+`warn` 下这些 INFO 静默——此时**响应报告即完整结论**（双通道兜底）；需留日志证据时调级
+（须重启）：
+
+```bash
+RUST_LOG=info cargo run -p velox-mesh        # 或 VELOX_MESH__LOG__LEVEL=info
+```
+
+检索（**务必 `grep -F` 固定串**：`[` 是正则元字符，不加 `-F` 会匹配任意含 v/x/p/r/o/b/e
+字母的普通行）：
+
+```bash
+grep -F "[vx-probe]" logs/velox-mesh.log | grep -F "<probe_id>"   # 还原一次完整链路
+```
+
+### 敏感边界（内网调试定位）
+
+- 探测报告暴露内部拓扑（实例地址/端口），敏感度与既有管理面 `GET /api/v1/mesh/routes` 相当；
+  v1 不加鉴权；
+- URL query 原样呈现——query 可能含 token 类敏感参数，排障时注意脱敏（脱敏能力范围外）；
+- 请求头**只记名、永不记值**（authorization/cookie 类敏感头零值暴露）。
+
 ## 降级语义
 
 - mesh 启动时不依赖 registry 可用（首拉失败仅告警，poller 持续重试）；
