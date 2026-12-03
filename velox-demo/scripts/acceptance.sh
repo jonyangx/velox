@@ -2,7 +2,8 @@
 # velox-demo 端到端验收（host 模式，仓库根 = Cargo workspace 根）。
 #
 # 覆盖链路：健康检查 → 注册/发现 → 直连 provider → 配置中心热更（builtin→config_center）
-#   → mesh 转发一致性 → 扩容第二实例验证轮询 LB → SIGKILL 宕机剔除 → SIGTERM 优雅注销。
+#   → mesh 转发一致性 → 扩容第二实例验证轮询 LB → 链路探测（trace staining：四步模拟报告/
+#   染色日志 [vx-probe]/两态/轮询游标不受扰动）→ SIGKILL 宕机剔除 → SIGTERM 优雅注销。
 #
 # 前置依赖：cargo、curl、jq（jq 缺失请先安装，脚本会显式报错）。
 # 端口占用（固定）：8100/8101/8200/8300/9000/9001/9100，启动前必须空闲。
@@ -174,10 +175,14 @@ done
 info "步骤 2/5：短 TTL 启动 velox 子系统（heartbeat_ttl=6s / sweep=2s，仅限验收环境）..."
 export VELOX_REGISTRY__REGISTRY__HEARTBEAT_TTL_SECS=6
 export VELOX_REGISTRY__REGISTRY__SWEEP_INTERVAL_SECS=2
-for crate in velox-registry velox-config velox-mesh; do
+for crate in velox-registry velox-config; do
   start_demo "$crate" "$crate" "$crate/config/$crate.toml"
   wait_healthz "$crate" || die "$crate 未就绪"
 done
+# 探测染色日志（[vx-probe]）为 INFO 级、默认 warn 静默——仅验收环境调级（02 §6.5），
+# 使本脚本可对真实日志文件做染色断言；其余服务保持默认级别不变
+start_demo velox-mesh velox-mesh velox-mesh/config/velox-mesh.toml VELOX_MESH__LOG__LEVEL=info
+wait_healthz velox-mesh || die "velox-mesh 未就绪"
 
 # ---- 步骤 3：启动 demo 两服务（心跳 2s，加快注册/剔除收敛） ----
 info "步骤 3/5：启动 demo-provider(:9000) 与 demo-consumer(:9100)..."
@@ -285,17 +290,142 @@ distinct="$(printf '%s\n' "${lb_ids[@]}" | sort -u | wc -l | tr -d ' ')"
 }
 ok "轮询 LB：6 次调用覆盖 2 个不同实例"
 
-# 4.7 SIGKILL 第二实例模拟宕机 → TTL(6s)+sweep(2s) 剔除（覆盖 mesh poll=5s 余量）
-info "── 4.7 宕机剔除（SIGKILL 第二实例） ──"
+# 4.7 链路探测（trace staining，02 §6.5 / 03 TC-12）：数据面显式头触发，mesh 完整模拟
+#     一次调用的四步链路决策（路由匹配→服务发现→负载均衡→目标 URL）并转发前截断，
+#     响应 200 + JSON 报告；日志每步一条带 [vx-probe] 关键字 + probe_id 的 INFO 事件。
+# 分工说明（02 §6.5 如实声明）：「上游零请求」的权威断言在 velox-mesh 集成测试
+#     （tests/probe.rs 假上游计数器，进程内可靠计数）；本 e2e 段以「探测前后轮询序列
+#     不变 + provider 无异常」间接佐证——demo-provider 无逐请求计数端点且 demo 业务
+#     代码零改造（01 §6 范围外），bash 层不引入额外假上游进程。
+info "── 4.7 链路探测（X-Velox-Trace-Probe: 1，info 级染色日志） ──"
+mesh_log="$VELOX_LOG_DIR/velox-mesh.log"
+probe_path="/proxy/demo-provider/api/v1/greeting/$GREET_NAME"
+probe_call() {  # 探测一次（$1=次数上下文）；结果经全局变量 PROBE_STATUS/PROBE_BODY 回传
+  local out
+  if ! out="$(curl -sS -m 5 -H 'X-Velox-Trace-Probe: 1' -w '\n%{http_code}' "$MESH_URL$probe_path")"; then
+    die "探测请求（$1）失败（连接失败）"
+  fi
+  PROBE_STATUS="${out##*$'\n'}"
+  PROBE_BODY="${out%$'\n'*}"
+}
+wait_dyed_lines() {  # $1 probe_id $2 期望最少条数 $3 超时秒；非阻塞落盘队列需短重试。
+  #                   关键字检索一律 grep -F 固定串（[ 是正则元字符，GATE2 F-1 同口径）
+  local pid="$1" want="$2" timeout="${3:-5}" n=0
+  local deadline=$((SECONDS + timeout))
+  while (( SECONDS < deadline )); do
+    n="$(grep -F '[vx-probe]' "$mesh_log" 2>/dev/null | grep -cF "$pid" || true)"
+    (( n >= want )) && { printf '%s' "$n"; return 0; }
+    sleep 0.2
+  done
+  printf '%s' "$n"; return 1
+}
+lb_normal_call() {  # $1 上下文；经 consumer 发普通转发（mesh 数据面唯一观测口），输出 instance_id
+  local body
+  body="$(must_get "$CONS_URL/api/v1/consumer/greeting/$GREET_NAME")"
+  jq_get "$body" '.provider.instance_id' "普通转发调用（$1）"
+}
+
+# ① AC-5/N-1 前提基线：探测前 4 次普通调用记录轮询序列（4.6 已扩容至 2 实例）
+baseline_ids=()
+for i in 1 2 3 4; do
+  baseline_ids+=("$(lb_normal_call "基线 $i")")
+  sleep 0.1
+done
+ok "轮询基线（4 次）：${baseline_ids[*]}"
+
+# ② AC-1：探测主链路——200 + JSON 报告四步（probe_id/result/steps/request）
+probe_call "主链路"
+[[ "$PROBE_STATUS" == "200" ]] || { info "原始响应：$PROBE_BODY"; die "探测响应状态码：期望 200，实际 $PROBE_STATUS"; }
+probe_id="$(jq_get "$PROBE_BODY" '.probe_id' "探测报告 probe_id")"
+[[ -n "$probe_id" ]] || { info "原始响应：$PROBE_BODY"; die "探测报告 probe_id 为空"; }
+assert_val() {  # $1 描述 $2 body $3 jq filter $4 期望
+  local desc="$1" got
+  got="$(jq_get "$2" "$3" "$desc")"
+  [[ "$got" == "$4" ]] || { info "原始响应：$2"; die "$desc：期望 '$4'，实际 '$got'"; }
+}
+assert_val "探测 result"        "$PROBE_BODY" '.result' "ok"
+assert_val "探测 steps 四步"    "$PROBE_BODY" '.steps | length' "4"
+probe_url="$(jq_get "$PROBE_BODY" '.steps[3].url' "探测目标 URL")"
+[[ "$probe_url" == "http://127.0.0.1:900"* ]] || { info "原始响应：$PROBE_BODY"; die "探测目标 URL 应指向 provider 实例（127.0.0.1:900x）：$probe_url"; }
+assert_val "探测 request.method" "$PROBE_BODY" '.request.method' "GET"
+assert_val "探测 request.path"   "$PROBE_BODY" '.request.path' "$probe_path"
+ok "探测报告：result=ok，四步齐（目标 URL=$probe_url）"
+
+# ③ AC-2/NFR-3：染色日志可还原——真实文件（velox-common 落盘链路），grep -F 固定串
+if ! dyed_n="$(wait_dyed_lines "$probe_id" 5 5)"; then
+  info "mesh 日志：$mesh_log"
+  die "染色日志：5s 内未等到 ≥5 条含 probe_id=$probe_id 的 [vx-probe] 行（实际 $dyed_n）"
+fi
+dyed_seq="$(grep -F '[vx-probe]' "$mesh_log" 2>/dev/null | grep -F "$probe_id" \
+  | grep -oE 'route_match|service_discovery|load_balance|target_url|probe_complete' || true)"
+dyed_want="$(printf '%s\n' route_match service_discovery load_balance target_url probe_complete)"
+[[ "$dyed_seq" == "$dyed_want" ]] || {
+  info "实际事件序列：$dyed_seq"
+  die "染色日志五事件顺序不符（AC-2④ 时间序还原）"
+}
+ok "染色日志：本次探测 $dyed_n 条 [vx-probe] 行，五事件齐且按 route_match→…→probe_complete 有序"
+
+# ④ AC-6/E-1：异常链路两态之一——不存在的服务：探测正常完成（200 + no_such_service，
+#    终止于服务发现步），日志同样染色可查
+ghost_status="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'X-Velox-Trace-Probe: 1' "$MESH_URL/proxy/ghost-service/ping")"
+[[ "$ghost_status" == "200" ]] || die "异常探测状态码：期望 200（Q4 探测动作成功语义），实际 $ghost_status"
+ghost_body="$(curl -fsS -m 5 -H 'X-Velox-Trace-Probe: 1' "$MESH_URL/proxy/ghost-service/ping")"
+assert_val "异常探测 result"            "$ghost_body" '.result' "no_such_service"
+assert_val "异常探测 steps 终止于发现步" "$ghost_body" '.steps | length' "2"
+# 布尔断言经 tostring（jq_get 的 jq -e 对 false 以非零退出，属工具语义非链路问题）
+assert_val "异常探测 found=false"        "$ghost_body" '.steps[1].found | tostring' "false"
+ghost_pid="$(jq_get "$ghost_body" '.probe_id' "异常探测 probe_id")"
+if ! ghost_n="$(wait_dyed_lines "$ghost_pid" 3 5)"; then
+  die "异常探测染色日志：5s 内未等到 ≥3 条含 probe_id=$ghost_pid 的 [vx-probe] 行（实际 $ghost_n）"
+fi
+ok "异常探测：200 + no_such_service（2 步终止于发现步），染色 $ghost_n 条可查"
+
+# ⑤ AC-5/FR-6：穿插 10 次探测，轮询游标不受扰动——探测后普通调用序列与基线延续
+#    （严格交替不重边：若探测推进游标，跨段边界必出现相邻重复），预览选中实例 ∈ 基线实例集
+probe_ids=()
+probe_sel=()
+for i in $(seq 1 10); do
+  probe_call "穿插 $i"
+  probe_ids+=("$(jq_get "$PROBE_BODY" '.probe_id' "探测 #$i probe_id")")
+  probe_sel+=("$(jq_get "$PROBE_BODY" '.steps[2].selected.instance_id' "探测 #$i 预览实例")")
+  sleep 0.05
+done
+probe_distinct="$(printf '%s\n' "${probe_ids[@]}" | sort -u | wc -l | tr -d ' ')"
+[[ "$probe_distinct" == "10" ]] || die "探测唯一性（TC-02）：10 次探测 probe_id 去重=$probe_distinct，期望 10"
+for sel in "${probe_sel[@]}"; do
+  found=0
+  for bid in "${baseline_ids[@]}"; do [[ "$sel" == "$bid" ]] && found=1; done
+  [[ "$found" == "1" ]] || die "探测预览选中实例 $sel 不在基线实例集合 {${baseline_ids[*]}} 中"
+done
+after_ids=()
+for i in 1 2 3 4; do
+  after_ids+=("$(lb_normal_call "探测后 $i")")
+  sleep 0.1
+done
+full_seq=("${baseline_ids[@]}" "${after_ids[@]}")
+seq_distinct="$(printf '%s\n' "${full_seq[@]}" | sort -u | wc -l | tr -d ' ')"
+[[ "$seq_distinct" == "2" ]] || die "探测后轮询：8 次调用去重实例数=$seq_distinct，期望 2"
+prev=""
+for id in "${full_seq[@]}"; do
+  [[ "$id" == "$prev" ]] && {
+    info "实例序列：${full_seq[*]}"
+    die "探测后轮询序列出现相邻重复（$prev→$id）：游标疑被探测扰动（AC-5）"
+  }
+  prev="$id"
+done
+ok "LB 游标不受扰动：穿插 10 次探测后序列 ${full_seq[*]} 严格交替、预览选中 ∈ 基线集合"
+
+# 4.8 SIGKILL 第二实例模拟宕机 → TTL(6s)+sweep(2s) 剔除（覆盖 mesh poll=5s 余量）
+info "── 4.8 宕机剔除（SIGKILL 第二实例） ──"
 pid2="$(cat "$VELOX_RUN_DIR/demo-provider-2.pid")"
 kill -9 "$pid2" 2>/dev/null || true
 rm -f "$VELOX_RUN_DIR/demo-provider-2.pid"
 wait_json_eq "registry demo-provider 健康实例数回落=1" \
   "$REG_URL/api/v1/registry/services/demo-provider/instances?healthy=true" 'length' 1 20 1
 
-# 4.8 SIGTERM 第一 provider 优雅注销 → registry 服务清单不再包含 demo-provider
+# 4.9 SIGTERM 第一 provider 优雅注销 → registry 服务清单不再包含 demo-provider
 #     （若 provider 实现仅处理 SIGINT，则由 TTL 剔除兜底，同样能在超时内满足断言）
-info "── 4.8 优雅注销（SIGTERM 第一 provider） ──"
+info "── 4.9 优雅注销（SIGTERM 第一 provider） ──"
 pid1="$(cat "$VELOX_RUN_DIR/demo-provider.pid")"
 kill -TERM "$pid1" 2>/dev/null || true
 wait_json_eq "registry 不再包含 demo-provider" \
@@ -305,5 +435,5 @@ wait_json_eq "registry 不再包含 demo-provider" \
 info "步骤 5/5：全部断言通过"
 ok "════════ velox-demo 验收 PASS ════════"
 info "覆盖：健康检查×6 → 注册/发现（各 1 健康实例）→ 直连 builtin → 配置热更 config_center \
-→ mesh 转发一致（via/greeting/instance_id）→ 扩容轮询 LB（6 次 2 实例）→ SIGKILL 剔除回落 \
-→ SIGTERM 优雅注销"
+→ mesh 转发一致（via/greeting/instance_id）→ 扩容轮询 LB（6 次 2 实例）→ 链路探测 \
+（报告四步/染色 [vx-probe]×5/两态/游标不受扰动）→ SIGKILL 剔除回落 → SIGTERM 优雅注销"
