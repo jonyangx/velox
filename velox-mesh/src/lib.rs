@@ -8,6 +8,7 @@
 pub mod api;
 pub mod config;
 pub mod discovery;
+pub mod probe;
 pub mod proxy;
 
 use std::sync::Arc;

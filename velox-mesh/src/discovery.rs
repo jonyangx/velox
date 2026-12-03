@@ -56,6 +56,18 @@ impl Snapshot {
     }
 }
 
+/// 只读探测结果：区分「服务不存在」与「存在但无健康实例」（GATE1 观察项 N-2）。
+pub struct PeekOutcome {
+    /// 探测时刻快照的原子视图（E-9：后续步骤全部使用该份 Arc，不受并发刷新影响）
+    pub snapshot: Arc<Snapshot>,
+    /// 快照中是否存在该服务名
+    pub found: bool,
+    /// 该服务的健康实例数
+    pub healthy_instances: usize,
+    /// 预览选中实例；Some 当且仅当 healthy_instances > 0
+    pub selected: Option<Endpoint>,
+}
+
 /// 单服务实例拉取的并发上限。
 ///
 /// 取舍：registry 是单一中心组件，无上限并发会对它造成瞬时连接风暴
@@ -171,6 +183,49 @@ impl Discovery {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % endpoints.len();
         Some(endpoints[idx].clone())
     }
+
+    /// 只读预览（链路探测用）：不推进轮询游标（FR-6/Q5/AC-5）。
+    ///
+    /// 实现仅用 `snapshot()`（Arc 克隆）与 `next.load()`，不写任何状态、不触碰锁写
+    /// 路径；idx 公式与 `pick()` 一致（load 替代 fetch_add）。
+    /// 并发语义（诚实声明，02-architecture §4.5）：并发真实流量会在探测间隙推进游标，
+    /// 因此预览结果是「探测时刻将选中者」的 advisory 快照（报告以 `preview: true`
+    /// 显性化）；单探测内部快照 + 游标读取自洽，满足 E-9 原子视图要求。
+    pub fn peek(&self, service: &str) -> PeekOutcome {
+        let snapshot = self.snapshot();
+        let Some(endpoints) = snapshot.services.get(service) else {
+            return PeekOutcome {
+                snapshot,
+                found: false,
+                healthy_instances: 0,
+                selected: None,
+            };
+        };
+        let healthy_instances = endpoints.len();
+        let selected = if healthy_instances > 0 {
+            let idx = self.next.load(Ordering::Relaxed) % healthy_instances;
+            Some(endpoints[idx].clone())
+        } else {
+            None
+        };
+        PeekOutcome {
+            snapshot,
+            found: true,
+            healthy_instances,
+            selected,
+        }
+    }
+
+    /// 仅测试缝（02-architecture §6.2/A-8）：直接注入快照，集成测试无需起真实
+    /// registry。`#[doc(hidden)]` + 命名约定控制生产误用风险，不进入任何生产请求路径
+    /// （非请求路径，允许带信息的 expect，与既有单测惯例一致）。
+    #[doc(hidden)]
+    pub fn install_snapshot(&self, snapshot: Arc<Snapshot>) {
+        *self
+            .snapshot
+            .write()
+            .expect("install_snapshot 测试缝：快照写锁不应中毒") = snapshot;
+    }
 }
 
 /// 拉取单个服务的健康实例列表。
@@ -260,5 +315,79 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    fn peek_distinguishes_two_absence_states() {
+        // N-2/TC-06：服务不存在（found=false）与服务存在但实例为空（found=true 且 0 实例）
+        let discovery = empty_discovery();
+        let snapshot = Arc::new(Snapshot {
+            services: BTreeMap::from([("svc-empty".to_string(), Vec::new())]),
+            fetched_at: Some(Instant::now()),
+        });
+        discovery.install_snapshot(snapshot);
+
+        let missing = discovery.peek("svc-missing");
+        assert!(!missing.found);
+        assert_eq!(missing.healthy_instances, 0);
+        assert!(missing.selected.is_none());
+
+        let empty = discovery.peek("svc-empty");
+        assert!(empty.found, "服务名存在时应 found=true");
+        assert_eq!(empty.healthy_instances, 0);
+        assert!(empty.selected.is_none());
+    }
+
+    #[test]
+    fn peek_does_not_advance_round_robin_cursor() {
+        // AC-5/FR-6：peek×10 零推进——若 peek 推进游标，第二次 pick 必错位
+        let discovery = empty_discovery();
+        let endpoints: Vec<Endpoint> = (1..=2)
+            .map(|i| Endpoint {
+                instance_id: Uuid::new_v4(),
+                address: format!("10.0.0.{i}"),
+                port: 9000,
+            })
+            .collect();
+        let snapshot = Arc::new(Snapshot {
+            services: BTreeMap::from([("svc-a".to_string(), endpoints)]),
+            fetched_at: Some(Instant::now()),
+        });
+        discovery.install_snapshot(snapshot);
+
+        // 基线：pick → A（游标 0 → 1）
+        assert_eq!(discovery.pick("svc-a").unwrap().address, "10.0.0.1");
+        for _ in 0..10 {
+            let peek = discovery.peek("svc-a");
+            assert_eq!(
+                peek.selected.as_ref().unwrap().address,
+                "10.0.0.2",
+                "peek 应按当前游标（load 不 fetch_add）预览 B"
+            );
+            assert!(peek.found);
+            assert_eq!(peek.healthy_instances, 2);
+        }
+        // peek 十次零推进：游标仍为 1，下一次 pick 必为 B
+        assert_eq!(discovery.pick("svc-a").unwrap().address, "10.0.0.2");
+    }
+
+    #[test]
+    fn peek_returns_atomic_snapshot_view() {
+        // E-9：peek 返回的 snapshot 即注入的那份 Arc（原子视图）
+        let discovery = empty_discovery();
+        let endpoints = vec![Endpoint {
+            instance_id: Uuid::new_v4(),
+            address: "10.0.0.1".to_string(),
+            port: 9000,
+        }];
+        let snapshot = Arc::new(Snapshot {
+            services: BTreeMap::from([("svc-a".to_string(), endpoints)]),
+            fetched_at: Some(Instant::now()),
+        });
+        discovery.install_snapshot(Arc::clone(&snapshot));
+
+        let peek = discovery.peek("svc-a");
+        assert!(Arc::ptr_eq(&peek.snapshot, &snapshot));
+        assert_eq!(peek.snapshot.age_secs(), snapshot.age_secs());
     }
 }
