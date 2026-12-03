@@ -47,14 +47,15 @@ bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-830
 - 一次 PR 只做一件事；架构级改动先补 ADR（`docs/adr/`）再动代码；
 - **不提交**：运行数据（`logs/`、`data/`）、`docs/specs/_pipeline-state.md`（流水线自动维护）、`docs/brd/`（未跟踪内容，不触碰）。
 
-## 项目记忆（截至 2026-11-27，动态信息，过时请更新）
+## 项目记忆（截至 2026-12-03，动态信息，过时请更新）
 
 - **演进阶段**：v0.1 骨架 + v0.2 部分能力已落地（registry 持久化 + watch、config 并发限流 + SQLite 存储、全子系统日志轮转经 velox-common log 组件）；F4 已将 velox-log 重构为通用基础库 velox-common（log 降格为首个组件）。
 - **已完成 feature**（dev-pipeline 验收，工件在 `docs/specs/<slug>/`；2026-11-27 QA 批量复审后全部终态）：
   - F1 addlog（DONE）：velox-log 共享库 + 五个运行时二进制接入；
   - F2 registry-persistence-watch（CONDITIONAL-DONE，终态维持）：唯一结转遗留 = AC-13 register/deregister 写穿裁决交上游（有效测量比值 9.444/11.808>2，属写穿语义与端点阈值的需求侧张力，处置后 GATE3 复核）；
   - F3 instance-concurrency-limit（DONE）：C1/C2 闭合；
-  - F4 log-to-common（DONE）：velox-log 重构为 velox-common（log 降格为组件，28 例随迁测试全绿、行为零回退），主实现 `ce84974`。
+  - F4 log-to-common（DONE）：velox-log 重构为 velox-common（log 降格为组件，28 例随迁测试全绿、行为零回退），主实现 `ce84974`；
+  - trace-stainings（DONE，2026-12-03，新流水线册 F1）：mesh 调用链路探测（`X-Velox-Trace-Probe: 1` 触发、probe.rs 四步模拟零上游请求、discovery 只读 peek、`[vx-probe]` 染色日志 + JSON 报告），首个 mesh 集成套件 11 例随迁 + acceptance.sh 4.7 探测 e2e 段，全量 167 测试绿；GATE3 一次通过，工件 HEAD `82b850b`。
 - **遗留修复流 demo-hygiene**（PASS 留痕）：QA-1/QA-2/BUG-A1 全闭合——demo-consumer `defaults_match_contract` flaky 已由 `434f0c1` env 清理夹具根治、验收脚本跨轮 registry 残留已由 `46e1a84` 修复。
 - **在途**：无。
 - **已知既有问题**：唯一结转未处置项 = F2 的 AC-13 register/deregister 写穿裁决（见上，交上游，处置后 GATE3 复核）；其余已处置（`velox-config/src/limit.rs` 历史 rustfmt 工作树改动已随 e1a8738 远程合并消解；demo flaky 与验收脚本跨轮残留见 demo-hygiene 修复流，均已闭合）。
@@ -101,6 +102,7 @@ velox 的知识中枢与工程入口，**非 crate、无运行时代码**。是�
   - `specs/registry-persistence-watch/` 五件套齐全，05-acceptance **CONDITIONAL**（F2 终态维持：条件①②④⑤已闭合结清，唯一结转=AC-13 register/deregister 写穿裁决交上游，处置后 GATE3 复核）；
   - `specs/instance-concurrency-limit/` 五件套齐全，05-acceptance **DONE**（F3 终态：C1/C2 闭合）；
   - `specs/log-to-common/` 七件套齐全（五件套 + 01/02 评审记录），05-acceptance **PASS**（F4=DONE，终验覆盖 `ce84974`）；
+  - `specs/001-trace-stainings/` 七件套齐全（五件套 + 01/02 评审记录），05-acceptance **PASS**（trace-stainings 终态，GATE3 一次通过，区间 `c7a953c..82b850b`；BRD 原件 `docs/brd/003-trace-stainings.md`，编号映射按章程登记）；
   - `specs/demo-hygiene/` 新增 04+05 两件（遗留修复流留痕，无 01-03 工件），05-acceptance **PASS**（QA-1/QA-2/BUG-A1 全闭合：demo flaky 由 `434f0c1` 根治、验收脚本跨轮 registry 残留由 `46e1a84` 修复）；
 - 上述 04/05 报告已随 docs 收口提交 `cf75e33` 入库；提交区间与裁决细节见 `_pipeline-state.md`（只读）；
 - 文档引用 velox-log 的位置同步已完成：ADR-0002 顶部注记指向 ADR-0003；development.md 与 subsystems.md 活文档零 velox-log 残留（2026-11-27 核实）。
