@@ -1,12 +1,8 @@
 //! velox-mesh 服务网关入口（宿主机 daemon，per-host sidecar）。
 //!
 //! 职责边界（见 velox-mono/docs/subsystems.md）：只做流量转发与服务发现接入，
-//! 不做注册数据管理、不做配置存储。main 只负责装配。
-
-mod api;
-mod config;
-mod discovery;
-mod proxy;
+//! 不做注册数据管理、不做配置存储。main 只负责装配；
+//! 模块导出与共享状态定义见 src/lib.rs。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -14,16 +10,7 @@ use std::time::{Duration, Instant};
 
 use tracing::info;
 
-use crate::config::Config;
-use crate::discovery::Discovery;
-
-/// mesh 共享状态（数据面与管理面共用）。
-pub struct MeshState {
-    pub discovery: Arc<Discovery>,
-    /// 数据面转发 client（独立于控制面，超时参数独立）
-    pub http: reqwest::Client,
-    pub started_at: Instant,
-}
+use velox_mesh::{api, config::Config, discovery, discovery::Discovery, MeshState};
 
 fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
