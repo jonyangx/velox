@@ -90,10 +90,12 @@ velox 的知识中枢与工程入口，**非 crate、无运行时代码**。是�
 2. `docs/brd/` 未跟踪内容不入库；
 3. 修改本目录文档时保持与代码事实同步 —— 文档宣称的行为（API、配置、日志语义）必须与实现一致，或注明所属版本；
 4. 新增 ADR 编号顺延（下一个为 0005），格式参照 `docs/adr/0002-log-rotation.md`（背景/决策/理由/后果/备选已否决）；
-5. 本目录不新增任何可编译代码或运行时配置。
+5. 本目录不新增任何可编译代码或运行时配置；
+6. 本目录为**项目入口**（2026-12-03 起）：`memory/constitution.md`（项目宪章）与 `.eases/`（变更证据）落位于此，构建/cargo 命令仍在仓库根执行。
 
-### 目录记忆（截至 2026-11-27，动态信息，过时请更新）
+### 目录记忆（截至 2026-12-03，动态信息，过时请更新）
 
+- 项目宪章已初始化：`memory/constitution.md` v1.0.0（2026-12-03，Ratified 同日），ease-spec/dev-pipeline 治理基线；四项项目化裁决（交付门槛四命令全绿、用例先行非严格 TDD、不设覆盖率门槛、QA 关口替代双人审批）见章程 Clarifications；
 - feature 工件现状（2026-11-27 QA 批量复审后终态）：
   - `specs/addlog/` 五件套齐全，05-acceptance **PASS**（F1=DONE）；
   - `specs/registry-persistence-watch/` 五件套齐全，05-acceptance **CONDITIONAL**（F2 终态维持：条件①②④⑤已闭合结清，唯一结转=AC-13 register/deregister 写穿裁决交上游，处置后 GATE3 复核）；
