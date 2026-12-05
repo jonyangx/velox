@@ -21,7 +21,19 @@ thiserror.workspace = true
 futures.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+quinn.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+rustls-pemfile.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tower.workspace = true
 
 [dev-dependencies]
-# 集成测试 oneshot（复用既有 workspace 条目，非新增声明；02-architecture §6.2）
-tower.workspace = true
+# h3 测试证书运行期生成（含 IP SAN），产物不入库（OP-9 关口答复；02 §4.11）
+rcgen = "0.13"

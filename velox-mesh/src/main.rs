@@ -3,6 +3,9 @@
 //! 职责边界（见 velox-mono/docs/subsystems.md）：只做流量转发与服务发现接入，
 //! 不做注册数据管理、不做配置存储。main 只负责装配；
 //! 模块导出与共享状态定义见 src/lib.rs。
+//!
+//! 002 装配变化（ADR 0006）：插件注册表（配置声明初始集合，fail-fast）→
+//! 数据面入站替换为 serve.rs 逐连接协商循环（h2c/h1）；管理面保持 axum::serve。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -10,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use tracing::info;
 
-use velox_mesh::{api, config::Config, discovery, discovery::Discovery, MeshState};
+use velox_mesh::{
+    api, config::Config, discovery, discovery::Discovery, serve, MeshRuntime, MeshState,
+};
 
 fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
@@ -37,7 +42,7 @@ async fn run() -> anyhow::Result<()> {
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
         .build()?;
-    // 数据面 client：代理转发，超时由 proxy 配置决定
+    // 数据面 client：代理转发（legacy h1 通道；既有构建参数逐字节不动，FR-13）
     let proxy_http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(cfg.proxy.connect_timeout_secs))
         .timeout(Duration::from_secs(cfg.proxy.request_timeout_secs))
@@ -57,8 +62,28 @@ async fn run() -> anyhow::Result<()> {
         started_at: Instant::now(),
     });
 
-    // 关停广播通道：ctrl_c 后通知后台任务与两个 HTTP server 优雅退出（开发规范第 3.3 节）
+    // 插件注册表（002）：TOML `[plugins]` 声明初始集合（Config::load 已 fail-fast 校验）；
+    // h3 等插件 start 失败 → Failed 带原因（进程仍启动，管理面可见，§4.9.1）
+    let rt = MeshRuntime::assemble(
+        Arc::clone(&state),
+        &cfg.plugins,
+        Duration::from_secs(cfg.proxy.request_timeout_secs),
+        Duration::from_secs(cfg.proxy.stream_idle_timeout_secs),
+    )?;
+    for view in rt.plugins.snapshot() {
+        info!(
+            plugin = %view.name,
+            protocol = %view.protocol,
+            spec_version = %view.spec_version,
+            state = %view.state,
+            "plugin loaded"
+        );
+    }
+
+    // 关停广播通道：ctrl_c 后通知后台任务、入站 accept 循环与管理面 server 优雅退出
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    // drain 任务同通道收敛（§4.9.2）
+    rt.plugins.attach_shutdown(shutdown_rx.clone());
 
     // 后台任务：周期刷新服务快照（带优雅退出通道）
     let poller = {
@@ -71,8 +96,7 @@ async fn run() -> anyhow::Result<()> {
         ))
     };
 
-    let inbound_app = api::inbound_router(Arc::clone(&state));
-    let admin_app = api::admin_router(state);
+    let admin_app = api::admin_router(Arc::clone(&rt));
 
     let inbound_addr: SocketAddr = cfg
         .server
@@ -96,20 +120,14 @@ async fn run() -> anyhow::Result<()> {
         "velox-mesh started (per-host daemon)"
     );
 
-    // 数据面与管理面并行服务；收到关停信号后用 with_graceful_shutdown 排空在途请求，
-    // 替代原先的 abort() 硬中止
+    // 数据面：逐连接协商 accept 循环（002 §4.6，替代 axum::serve）；
+    // 管理面：axum::serve + h1（口径不变）。
+    // 收到关停信号后停止 accept 并排空存量连接/在途请求。
     let inbound = {
-        let mut shutdown = shutdown_rx.clone();
+        let rt = Arc::clone(&rt);
+        let shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(inbound_listener, inbound_app)
-                .with_graceful_shutdown(async move {
-                    // 关停信号到达（或发送端关闭）即开始排空
-                    let _ = shutdown.changed().await;
-                })
-                .await
-            {
-                tracing::error!(error = %e, "inbound server exited with error");
-            }
+            serve::serve_inbound(inbound_listener, rt, shutdown).await;
         })
     };
     let admin = {
@@ -117,6 +135,7 @@ async fn run() -> anyhow::Result<()> {
         tokio::spawn(async move {
             if let Err(e) = axum::serve(admin_listener, admin_app)
                 .with_graceful_shutdown(async move {
+                    // 关停信号到达（或发送端关闭）即开始排空
                     let _ = shutdown.changed().await;
                 })
                 .await
@@ -128,8 +147,8 @@ async fn run() -> anyhow::Result<()> {
 
     tokio::signal::ctrl_c().await?;
     info!("shutdown signal received");
-    // 广播关停：两个 server 优雅排空在途请求，poller 退出刷新循环；
-    // 等全部任务确认退出后再结束进程
+    // 广播关停：入站循环停止 accept、存量连接排空；管理面优雅排空；poller 退出；
+    // drain 任务同通道收敛；等全部任务确认退出后再结束进程
     let _ = shutdown_tx.send(true);
     let _ = poller.await;
     let _ = inbound.await;

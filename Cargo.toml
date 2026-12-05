@@ -31,10 +31,24 @@ anyhow = "1"
 thiserror = "2"
 futures = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "stream"] }
+# —— 002 协议插件化（ADR 0006 D7）：h2 直连栈（流式 + trailers 保真 + 入站逐连接协商）——
+hyper = { version = "1", default-features = false, features = ["http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "server", "server-auto", "service", "http1", "http2"] }
+# —— 002 h3/QUIC 出站（quinn 由 reqwest 传递依赖转直接；crypto 统一 ring 系）——
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls"] }
+h3 = "0.0"
+h3-quinn = "0.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+webpki-roots = "0.26"
+rustls-pemfile = "2"
 # SQLite 存储（velox-config）：bundled 特性把 SQLite 源码编入二进制，构建不依赖系统 libsqlite3
 rusqlite = { version = "0.43", features = ["bundled"] }
 tower = { version = "0.5", features = ["util"] }
+# —— 002 协议插件化（ADR 0006 D7）：body 帧/流适配（axum/hyper 同源传递依赖显式化）——
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
 
 [profile.release]
 lto = "thin"
