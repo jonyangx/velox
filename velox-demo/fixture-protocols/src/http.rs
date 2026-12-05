@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 
 use bytes::Bytes;
+use futures::StreamExt as _;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Incoming;
@@ -10,7 +11,6 @@ use hyper::http::header::HeaderValue;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::json;
-use futures::StreamExt as _;
 use tokio::net::TcpListener;
 
 /// 统一响应 body（hyper 1.x 无具体 Body 类型：http_body_util 组合 + 装箱）。
@@ -18,8 +18,8 @@ type BoxBody = UnsyncBoxBody<Bytes, BoxError>;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 fn full_body(bytes: Bytes) -> BoxBody {
-    let mapped = Full::new(bytes)
-        .map_err(|never: std::convert::Infallible| -> BoxError { match never {} });
+    let mapped =
+        Full::new(bytes).map_err(|never: std::convert::Infallible| -> BoxError { match never {} });
     UnsyncBoxBody::new(mapped)
 }
 
@@ -37,7 +37,10 @@ fn stream_body(
 fn response(status: u16, mime: &str, body: BoxBody) -> hyper::Response<BoxBody> {
     hyper::Response::builder()
         .status(status)
-        .header("content-type", HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/json")))
+        .header(
+            "content-type",
+            HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/json")),
+        )
         .body(body)
         .unwrap_or_else(|e| internal_error_response(e.to_string()))
 }
@@ -55,7 +58,8 @@ pub async fn serve(listener: TcpListener) -> Result<(), std::io::Error> {
         };
         tokio::spawn(async move {
             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-            let conn = builder.serve_connection_with_upgrades(TokioIo::new(tcp), service_fn(handle));
+            let conn =
+                builder.serve_connection_with_upgrades(TokioIo::new(tcp), service_fn(handle));
             tokio::pin!(conn);
             let _ = conn.await;
         });
@@ -64,9 +68,7 @@ pub async fn serve(listener: TcpListener) -> Result<(), std::io::Error> {
 }
 
 /// 协议桩路由：全路径幂等、无状态（acceptance 断言对象）。
-async fn handle(
-    req: hyper::Request<Incoming>,
-) -> Result<hyper::Response<BoxBody>, Infallible> {
+async fn handle(req: hyper::Request<Incoming>) -> Result<hyper::Response<BoxBody>, Infallible> {
     use hyper::http::header::CONTENT_TYPE;
 
     let method = req.method().clone();
@@ -138,13 +140,19 @@ async fn handle(
         (_, "/sse") => {
             let query = query.as_str();
             let events = parse_query_param(query, "events").unwrap_or(5).min(50) as usize;
-            let interval_ms = parse_query_param(query, "interval_ms").unwrap_or(100).min(1000);
+            let interval_ms = parse_query_param(query, "interval_ms")
+                .unwrap_or(100)
+                .min(1000);
             let chunks = (0..events)
                 .map(|i| format!("event: tick\ndata: {{\"i\":{i}}}\n\n"))
                 .collect::<Vec<_>>();
             sse_stream_response(events, interval_ms, chunks)
         }
-        _ => json_response(404, &json!({"code": "not_found", "path": path}), "application/json"),
+        _ => json_response(
+            404,
+            &json!({"code": "not_found", "path": path}),
+            "application/json",
+        ),
     };
     Ok(response)
 }
@@ -158,7 +166,11 @@ fn sse_response(payload: String) -> hyper::Response<BoxBody> {
 }
 
 /// SSE 分段流响应（逐帧 sleep，供非缓冲断言计时）。
-fn sse_stream_response(events: usize, interval_ms: u64, chunks: Vec<String>) -> hyper::Response<BoxBody> {
+fn sse_stream_response(
+    events: usize,
+    interval_ms: u64,
+    chunks: Vec<String>,
+) -> hyper::Response<BoxBody> {
     let stream = futures::stream::unfold(
         (0usize, events, interval_ms, chunks),
         |(i, events, interval_ms, mut chunks)| async move {
@@ -167,7 +179,10 @@ fn sse_stream_response(events: usize, interval_ms: u64, chunks: Vec<String>) -> 
             }
             tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
             let chunk = chunks.remove(0);
-            Some((Ok::<Bytes, std::io::Error>(Bytes::from(chunk)), (i + 1, events, interval_ms, chunks)))
+            Some((
+                Ok::<Bytes, std::io::Error>(Bytes::from(chunk)),
+                (i + 1, events, interval_ms, chunks),
+            ))
         },
     );
     response(200, "text/event-stream", stream_body(stream))
