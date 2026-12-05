@@ -21,12 +21,14 @@
 
 | 做 | 不做 |
 |----|------|
-| 入站 HTTP 反向代理（`/proxy/{service}/...`） | 业务逻辑处理 |
+| 入站 HTTP 反向代理（`/proxy/{service}/...`）：HTTP/1.1 常驻 + 明文 h2c（prior knowledge，h2 插件启用时逐连接协商）；入站 h1 终结属核心监听层，不随 h1 插件停用变化（ADR 0006/N5 口径） | 业务逻辑处理 |
 | 基于 velox-registry 的服务发现与本地快照缓存 | 服务注册数据的管理（那是 registry 的事） |
 | 负载均衡（v0.1 轮询） | 复杂路由规则（灰度、熔断留待 v0.3+） |
 | 注册中心不可用时的只读降级 | 配置的存储与分发 |
-| 管理 API：路由表/实例表查询（`:8101`） | 跨宿主机的全局流量调度 |
-| 调用链路探测（trace staining）：`X-Velox-Trace-Probe: 1` 头触发链路决策模拟（零上游真实请求），返回 JSON 探测报告 + `[vx-probe]` 染色日志 | 分布式追踪采集上报（仅本地染色日志与探测报告） |
+| 管理 API：路由表/实例表查询、插件清单与启停（`:8101`） | 跨宿主机的全局流量调度 |
+| 协议插件化数据面（002，ADR 0006）：传输插件 h1/h2/h3（出站候选链 h3→h2→h1，h3 仅连接建立期失败回退 + 失败负缓存）+ 应用协议插件 A2A 1.0 / MCP 2026-07-28 透明代理（零语义增值、零协议 SDK）；编译期注册 + 运行时启停状态机，`[plugins]` 声明初始集合与版本校验，drain 窗口默认 30s，panic 隔离（failed 可见、不自动重载） | 协议语义层增值（任务编排/工具审计/prompt 审查）；velox-config 中心化插件下发（后置演进，需 ADR） |
+| 响应体流式回吐（废除全量缓冲）：流式请求（gRPC/SSE 类）按空闲超时（默认 60s），普通请求维持总超时（默认 30s） | 请求体全双工透传（client-streaming，后置演进） |
+| 调用链路探测（trace staining）：`X-Velox-Trace-Probe: 1` 头触发链路决策模拟（零上游真实请求），返回 JSON 探测报告 + `[vx-probe]` 染色日志；探测仅绑 h1 骨架（D-5），新协议路径上探测头按普通头透传 | 分布式追踪采集上报（仅本地染色日志与探测报告） |
 
 ### 部署模型（关键约束）
 
@@ -42,6 +44,9 @@ GET  /healthz                        # 数据面健康检查（:8100）
 ANY  /proxy/{service}/*path          # 反向代理到目标服务健康实例
 GET  /api/v1/mesh/routes             # 当前路由快照（:8101）
 GET  /api/v1/mesh/status             # mesh 运行状态（:8101）
+GET  /api/v1/mesh/plugins            # 已注册协议插件清单与状态（:8101，002）
+POST /api/v1/mesh/plugins/{name}/enable   # 启用插件（:8101，002）
+POST /api/v1/mesh/plugins/{name}/disable  # 停用插件（drain 排空，:8101，002）
 ```
 
 ### 关键配置
@@ -58,6 +63,14 @@ poll_secs    = 5                # 快照刷新周期
 [proxy]
 connect_timeout_secs = 3
 request_timeout_secs = 30
+stream_idle_timeout_secs = 60   # 流式响应空闲超时（002）
+
+# 协议插件（002）：初始启用集合默认 ["h1"]（零回归）；版本声明可选，失配启动 fail-fast
+[plugins]
+enabled = ["h1"]
+drain_timeout_secs = 30
+# [plugins.versions]
+# h2 = "RFC 9113"
 
 # 子系统日志（addlog）：进程内轮转，3 份 × 200 MiB；默认 warn
 [log]
@@ -67,7 +80,7 @@ level = "warn" # VELOX_MESH__LOG__LEVEL / RUST_LOG 可覆盖（调级须重启�
 
 ### 演进路线
 
-v0.1 轮询负载均衡 → v0.2 降级策略完善 / 最少连接 → v0.3 mTLS、路由热更新 → v0.4+ gRPC 代理、灰度。
+v0.1 轮询负载均衡 → v0.2 降级策略完善 / 最少连接 → v0.3 mTLS（TLS ALPN h2 随 mTLS 交付）、路由热更新 → v0.4+ 灰度、协议插件后置演进（h3 连接池/0-RTT、服务级协议标签、velox-config 插件下发——均见 ADR 0006）。原「v0.4+ gRPC 代理」条目已由 002 多协议插件矩阵（h2 + A2A/MCP 透明代理）取代（Q9）。
 
 ---
 

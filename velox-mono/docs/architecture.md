@@ -56,13 +56,13 @@ velox 是一套以 Rust 构建的轻量微服务体系，目标运行环境为**
 
 | 链路 | 协议 | 说明 |
 |------|------|------|
-| 业务容器 → mesh | HTTP/1.1、HTTP/2 (h2c) | localhost，明文即可 |
-| mesh → 业务服务 | HTTP/1.1 | 反向代理转发 |
+| 业务容器 → mesh | HTTP/1.1、HTTP/2 (h2c prior knowledge，h2 插件启用时逐连接协商) | localhost，明文即可 |
+| mesh → 业务服务 | HTTP/1.1、HTTP/2 (h2c)、HTTP/3 (QUIC)；应用层 A2A 1.0 / MCP 2026-07-28 透明代理 | 反向代理转发（协议插件矩阵，002/ADR 0006） |
 | mesh → registry / config | HTTP + JSON | 周期拉取（pull），push 模式留待 v0.3+ |
 | 业务服务 → registry | HTTP + JSON | 注册、心跳、注销 |
 | 业务服务 → config | HTTP + JSON | 拉取配置 |
 
-> v0.x 全部采用 HTTP + JSON；gRPC 与配置变更推送（长轮询 / watch）列入后续演进。
+> 数据面自 002 起承载多协议：h1/h2/h3 传输 + A2A 1.0 / MCP 2026-07-28 透明代理（协议插件化，见 ADR 0006）；**管理面（mesh `:8101`）与控制面（velox-registry / velox-config 对外 API）保持 HTTP + JSON 不变**。TLS ALPN h2 随 mTLS 后置交付；配置变更推送（长轮询 / watch）与 velox-config 插件下发列入后续演进（需 ADR）。
 
 ## 4. 核心数据流
 
