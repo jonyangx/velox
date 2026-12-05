@@ -79,6 +79,30 @@ wait_json_eq() {  # $1 描述 $2 url $3 jq 过滤器 $4 期望值 $5 超时秒 $
   die "$desc：${timeout}s 内未等到 '$want'（filter=$filter）"
 }
 
+# ---- 毫秒时钟（4.10③ SSE 非缓冲计时用；BUG-1 修复：BSD date 不支持 %N，恒输出字面 'N'） ----
+# 能力探测一次并缓存实现：GNU date %N → gdate → python3；三者皆缺则显式 die（判据不可执行）
+NOW_MS_IMPL=""
+now_ms() {
+  local out
+  if [[ -z "$NOW_MS_IMPL" ]]; then
+    if out="$(date +%s%3N 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
+      NOW_MS_IMPL="date"
+    elif command -v gdate >/dev/null 2>&1 \
+         && out="$(gdate +%s%3N 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
+      NOW_MS_IMPL="gdate"
+    elif command -v python3 >/dev/null 2>&1; then
+      NOW_MS_IMPL="python3"
+    else
+      die "毫秒计时不可用（date %N / gdate / python3 均缺失），SSE 非缓冲判据无法执行"
+    fi
+  fi
+  case "$NOW_MS_IMPL" in
+    date)    date +%s%3N ;;
+    gdate)   gdate +%s%3N ;;
+    python3) python3 -c 'import time; print(int(time.time() * 1000))' ;;
+  esac
+}
+
 start_demo() {  # $1 运行名（.run/<名>.pid + logs/<名>.log） $2 二进制名 $3 配置路径 其后 VAR=VAL...
   local name="$1" bin="$2" cfg="$3"; shift 3
   local pidfile="$VELOX_RUN_DIR/$name.pid"
@@ -479,7 +503,7 @@ h2c_body="$(curl -fsS -m 5 --http2-prior-knowledge "$MESH_URL/proxy/$FIX_NAME/ec
 ok "h2 热接入 + h2c prior-knowledge 转发成功"
 
 # ③ SSE 非缓冲断言（NFR-1：首事件 < 400ms 且事件计数完整）
-sse_start_ms=$(date +%s%3N)
+sse_start_ms="$(now_ms)"
 first_event_ms=""
 sse_events=0
 sse_out="$(mktemp)"
@@ -489,7 +513,7 @@ curl -N -fsS -m 5 --http2-prior-knowledge \
 sse_curl_pid=$!
 while kill -0 "$sse_curl_pid" 2>/dev/null; do
   if [[ -z "$first_event_ms" ]] && grep -q '^event:' "$sse_out" 2>/dev/null; then
-    first_event_ms=$(( $(date +%s%3N) - sse_start_ms ))
+    first_event_ms=$(( $(now_ms) - sse_start_ms ))
   fi
   [[ -n "$first_event_ms" ]] && sleep 0.05 && continue
   sleep 0.02
@@ -510,6 +534,21 @@ fi
 ok "SSE 非缓冲：首事件 ${first_event_ms}ms（<400ms），事件计数 5/5"
 
 # ④ A2A card 透传 + MIME 原样 + MCP 桩冒烟（AC-5 冒烟级）
+# BUG-2 修复：a2a 默认未启用（默认集仅 ["h1"]），card 形态请求先被形态守卫以
+# 503 protocol_disabled 稳定拒绝——先断言该默认拒绝（AC-9 可判定实例，产品级契约），
+# 再显式 enable 后断言 card 透传；MCP 无流量级守卫（02 N3 既定），无需 enable。
+a2a_guard_code="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 \
+  "$MESH_URL/proxy/$FIX_NAME/.well-known/agent-card.json" || true)"
+a2a_guard_body="$(curl -sS -m 5 "$MESH_URL/proxy/$FIX_NAME/.well-known/agent-card.json" || true)"
+[[ "$a2a_guard_code" == "503" ]] \
+  || die "a2a 未启用时 card 请求应 503 protocol_disabled，实际 $a2a_guard_code"
+[[ "$(jq_get "$a2a_guard_body" '.code' "a2a 未启用稳定错误")" == "protocol_disabled" ]] \
+  || { info "原始响应：$a2a_guard_body"; die "a2a 未启用稳定 code 断言失败"; }
+if ! en_resp="$(curl -fsS -m 5 -X POST "$MESH_ADMIN_URL/api/v1/mesh/plugins/a2a/enable")"; then
+  die "POST a2a/enable 失败"
+fi
+[[ "$(jq_get "$en_resp" '.state' "a2a enable 响应")" == "enabled" ]] \
+  || { info "原始响应：$en_resp"; die "a2a enable 未生效"; }
 card_body="$(must_get "$MESH_URL/proxy/$FIX_NAME/.well-known/agent-card.json")"
 [[ "$(jq_get "$card_body" '.protocolVersion' "A2A card")" == "1.0" ]] \
   || { info "原始响应：$card_body"; die "A2A card 透传断言失败"; }
@@ -534,9 +573,28 @@ fi
   || { info "原始响应：$dis_resp"; die "h2 disable 未生效"; }
 # drain 收敛（无在途 → 立即 disabled）
 sleep 1
-dis_code="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 --http2-prior-knowledge "$MESH_URL/proxy/$FIX_NAME/echo" || true)"
+# BUG-3 修复：h2 停用后入站 h2 preface 连接由连接层以 HTTP/1.1 编码回
+# 503+protocol_disabled 后立即关闭（serve.rs::write_h2_disabled_response 口径）——
+# h2 客户端（--http2-prior-knowledge）无法把 h1 编码响应解析为 h2 帧，status 恒记 000，
+# 原断言与 h2 客户端解析能力耦合必败；且连接层关闭前 preface 字节未被消费（MSG_PEEK），
+# 裸字节读存在 RST 丢数据竞态，不宜作验收关口断言。故改走 HTTP 层形态守卫路径断言
+# 同一稳定错误契约（AC-10，强度不降且更严：加断稳定 code）：grpc 形态（content-type
+# application/grpc* 前缀判定，与 HTTP 版本无关）命中 h2 → 停用/排空即 503+protocol_disabled
+# JSON（h1 curl 可稳定读取）。连接层线上行为由 integration 套件（serve.rs h2_disabled）
+# 与 TA 等价最小活体 ⑤b（裸字节实读通过）双重覆盖，此处信息项留痕不耦合关口。
+dis_code="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 -X POST \
+  -H 'content-type: application/grpc' "$MESH_URL/proxy/$FIX_NAME/echo" || true)"
+dis_body="$(curl -sS -m 5 -X POST -H 'content-type: application/grpc' \
+  "$MESH_URL/proxy/$FIX_NAME/echo" || true)"
 [[ "$dis_code" == "503" ]] \
-  || die "h2 停用后 h2c 请求应 503 protocol_disabled，实际 $dis_code"
+  || die "h2 停用后 grpc 形态请求应 503 protocol_disabled，实际 $dis_code"
+[[ "$(jq_get "$dis_body" '.code' "h2 停用稳定错误")" == "protocol_disabled" ]] \
+  || { info "原始响应：$dis_body"; die "h2 停用稳定 code 断言失败"; }
+# 信息项（非断言）：停用期 h2 客户端实探——status=000（h1 编码响应不可被 h2 客户端解析，
+# 立即关闭不挂死），留痕 h2 编码协商语义
+h2c_dis_status="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 --http2-prior-knowledge \
+  "$MESH_URL/proxy/$FIX_NAME/echo" 2>/dev/null || true)"
+info "信息：停用期 h2c curl status=${h2c_dis_status}（h1 编码响应不可被 h2 客户端解析，非挂死）"
 if ! en_resp="$(curl -fsS -m 5 -X POST "$MESH_ADMIN_URL/api/v1/mesh/plugins/h2/enable")"; then
   die "POST h2/enable（重新启用）失败"
 fi
