@@ -218,3 +218,114 @@ pub fn header_name(name: &str) -> HeaderName {
 pub fn header_value(value: &str) -> HeaderValue {
     HeaderValue::from_str(value).unwrap()
 }
+
+// —— 002 插件化夹具（MeshRuntime 形态，02-architecture §6.2） ——
+
+use std::time::Duration;
+
+use velox_mesh::config::PluginsConfig;
+use velox_mesh::MeshRuntime;
+
+/// 插件化运行时：按启用集合装配（默认超时锚：总 30s / 空闲 60s / drain 30s）。
+pub fn make_runtime(
+    services: BTreeMap<String, Vec<Endpoint>>,
+    enabled: &[&str],
+) -> Arc<MeshRuntime> {
+    let cfg = PluginsConfig {
+        enabled: enabled.iter().map(|s| s.to_string()).collect(),
+        ..PluginsConfig::default()
+    };
+    make_runtime_with_config(services, cfg)
+}
+
+/// 插件化运行时：完整 PluginsConfig 自由度（版本声明/drain/h3 参数）。
+pub fn make_runtime_with_config(
+    services: BTreeMap<String, Vec<Endpoint>>,
+    plugins_cfg: PluginsConfig,
+) -> Arc<MeshRuntime> {
+    make_runtime_with_factories(
+        services,
+        plugins_cfg,
+        velox_mesh::plugins::builtin_factories(),
+    )
+}
+
+/// 插件化运行时：注入自定义工厂清单（panic 注入等故障注入用例，§6.2 lifecycle）。
+pub fn make_runtime_with_factories(
+    services: BTreeMap<String, Vec<Endpoint>>,
+    plugins_cfg: PluginsConfig,
+    factories: Vec<velox_mesh::plugins::PluginFactory>,
+) -> Arc<MeshRuntime> {
+    let discovery = Discovery::new("http://127.0.0.1:1".to_string(), reqwest::Client::new());
+    discovery.install_snapshot(Arc::new(Snapshot {
+        services,
+        fetched_at: Some(Instant::now()),
+    }));
+    let mesh = Arc::new(MeshState {
+        discovery: Arc::new(discovery),
+        http: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap(),
+        started_at: Instant::now(),
+    });
+    let plugins = Arc::new(
+        velox_mesh::plugins::PluginRegistry::new(&plugins_cfg, factories)
+            .expect("测试插件配置必然合法"),
+    );
+    Arc::new(MeshRuntime {
+        mesh,
+        plugins,
+        http_stream: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap(),
+        request_timeout: Duration::from_secs(30),
+        stream_idle_timeout: Duration::from_secs(60),
+    })
+}
+
+/// 数据面插件化路由快捷构造（oneshot 用）。
+pub fn plugin_router(rt: Arc<MeshRuntime>) -> Router {
+    velox_mesh::api::plugin_inbound_router(rt)
+}
+
+/// 管理面路由快捷构造（oneshot 用）。
+pub fn admin_router(rt: Arc<MeshRuntime>) -> Router {
+    velox_mesh::api::admin_router(rt)
+}
+
+/// 管理面 GET /api/v1/mesh/plugins 快捷请求。
+pub fn plugins_list() -> Request<axum::body::Body> {
+    Request::builder()
+        .uri("/api/v1/mesh/plugins")
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+/// 管理面 POST enable/disable 快捷请求。
+pub fn plugin_op(name: &str, op: &str) -> Request<axum::body::Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/mesh/plugins/{name}/{op}"))
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+/// 单服务实例快捷注入（MeshRuntime 形态）。
+pub fn runtime_with_instances(
+    service: &str,
+    instances: &[(&str, u16)],
+    enabled: &[&str],
+) -> Arc<MeshRuntime> {
+    let endpoints: Vec<Endpoint> = instances
+        .iter()
+        .map(|(address, port)| Endpoint {
+            instance_id: Uuid::new_v4(),
+            address: (*address).to_string(),
+            port: *port,
+        })
+        .collect();
+    make_runtime(BTreeMap::from([(service.to_string(), endpoints)]), enabled)
+}

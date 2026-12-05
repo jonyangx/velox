@@ -304,20 +304,25 @@ pub(crate) async fn send(
     }
     // 帧序列化：数据帧直到 EOF，再取 trailers（gRPC grpc-status 等，保真透传），最后 EOS。
     // unfold 驱动（stream 所有权随 state 轮转，免命名具体类型）；错误统一字符串化。
-    let frames = futures::stream::unfold(stream, |mut stream| async move {
+    // requester（SendRequest 句柄）随 state 延续到 body 消费完——提前 drop 会触发
+    // 连接 shutdown（H3_NO_ERROR），中断在途流式读取。
+    let frames = futures::stream::unfold(Some((requester, stream)), |state| async move {
+        let (requester, mut stream) = state?;
         match stream.recv_data().await {
             Ok(Some(mut buf)) => {
                 // impl Buf → Bytes（Bytes 背景下零拷贝）
                 use bytes::Buf;
                 let data = buf.copy_to_bytes(buf.remaining());
-                Some((Ok(H3Chunk::Data(data)), stream))
+                Some((Ok(H3Chunk::Data(data)), Some((requester, stream))))
             }
             Ok(None) => match stream.recv_trailers().await {
-                Ok(Some(trailers)) => Some((Ok(H3Chunk::Trailers(trailers)), stream)),
+                Ok(Some(trailers)) => {
+                    Some((Ok(H3Chunk::Trailers(trailers)), Some((requester, stream))))
+                }
                 Ok(None) => None,
-                Err(e) => Some((Err(e.to_string()), stream)),
+                Err(e) => Some((Err(e.to_string()), Some((requester, stream)))),
             },
-            Err(e) => Some((Err(e.to_string()), stream)),
+            Err(e) => Some((Err(e.to_string()), Some((requester, stream)))),
         }
     });
     let body = TimeoutBody::new(H3Body::new(frames), idle, cancel, PLUGIN_H3, guards);
