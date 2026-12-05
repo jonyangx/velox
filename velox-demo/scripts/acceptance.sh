@@ -99,7 +99,7 @@ cleanup() {
   trap - EXIT
   info "收尾：清理 demo 进程与 velox 子系统..."
   local name pidfile pid
-  for name in demo-provider-2 demo-consumer demo-provider velox-mesh velox-config velox-registry; do
+  for name in fixture-protocols demo-provider-2 demo-consumer demo-provider velox-mesh velox-config velox-registry; do
     pidfile="$VELOX_RUN_DIR/$name.pid"
     if [[ -f "$pidfile" ]]; then
       pid="$(cat "$pidfile" 2>/dev/null || true)"
@@ -126,11 +126,11 @@ cleanup() {
 }
 
 # ---- 步骤 0：前置检查（端口必须空闲、demo 配置必须在位） ----
-info "步骤 0：前置检查（固定端口 8100/8101/8200/8300/9000/9001/9100 必须空闲）"
+info "步骤 0：前置检查（固定端口 8100/8101/8200/8300/9000/9001/9100/9200 必须空闲）"
 [[ -f "$VELOX_ROOT/$PROV_CFG" ]] || die "缺少配置 $PROV_CFG（应由 demo 服务实现提供）"
 [[ -f "$VELOX_ROOT/$CONS_CFG" ]] || die "缺少配置 $CONS_CFG（应由 demo 服务实现提供）"
 bad_ports=()
-for p in 8100 8101 8200 8300 9000 9001 9100; do
+for p in 8100 8101 8200 8300 9000 9001 9100 9200; do
   # 无 -f：任意 HTTP 响应（含 404）即视为端口被占用
   if lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
     bad_ports+=("$p")
@@ -142,9 +142,10 @@ ok "前置检查通过"
 # ---- 步骤 1：编译 ----
 info "步骤 1/5：编译（scripts/build.sh 编译 core 三件套 + cargo 编译 demo 两服务）..."
 scripts/build.sh
-cargo build --quiet -p demo-provider -p demo-consumer
+cargo build --quiet -p demo-provider -p demo-consumer -p fixture-protocols
 [[ -x "$BUILD_BIN/demo-provider" ]] || die "缺少 $BUILD_BIN/demo-provider"
 [[ -x "$BUILD_BIN/demo-consumer" ]] || die "缺少 $BUILD_BIN/demo-consumer"
+[[ -x "$BUILD_BIN/fixture-protocols" ]] || die "缺少 $BUILD_BIN/fixture-protocols"
 ok "编译完成"
 
 # BUG-A1：每轮独占临时 cwd，registry JSON 与 config SQLite 均不读写用户运行数据。
@@ -431,9 +432,141 @@ kill -TERM "$pid1" 2>/dev/null || true
 wait_json_eq "registry 不再包含 demo-provider" \
   "$REG_URL/api/v1/registry/services" 'index("demo-provider") == null' "true" 15
 
+# 4.10 插件化与多协议冒烟（002，02 §6.3）：fixture 假上游(:9200) + mesh 插件清单/
+#       h2c prior-knowledge 转发 / SSE 非缓冲计时 / a2a card+MCP 冒烟 / 热插拔 PID 连续
+info "── 4.10 插件化与多协议冒烟（002） ──"
+# curl 能力显式检查（HTTP2 支持缺失直接报错，02 §6.3 R6）
+curl --version 2>/dev/null | grep -q "HTTP2" \
+  || die "curl 缺少 HTTP2 支持（--http2-prior-knowledge 不可用），请升级 curl"
+curl --help all 2>/dev/null | grep -q -- "--http2-prior-knowledge" \
+  || die "curl 版本不支持 --http2-prior-knowledge"
+FIXTURE_URL="http://127.0.0.1:9200"       # fixture-protocols 假上游
+FIX_NAME="fixture-protocols"              # registry 服务名（= mesh 转发目标）
+
+# 启动 fixture（无配置文件；日志走 addlog 默认目录）
+mkdir -p "$VELOX_RUN_DIR" "$VELOX_LOG_DIR"
+( cd "$ACCEPTANCE_RUNTIME" && exec "$BUILD_BIN/fixture-protocols" ) </dev/null >/dev/null 2> >(exec cat >&2) &
+echo $! > "$VELOX_RUN_DIR/fixture-protocols.pid"
+wait_json_eq "fixture-protocols :9200 就绪" "$FIXTURE_URL/healthz" '.status' "ok" 10
+
+# fixture 注册进 registry（实例 127.0.0.1:9200），等 mesh 快照拉取（poll=5s → 等 8s）
+if ! reg_resp="$(curl -fsS -m 5 -X POST -H 'Content-Type: application/json' \
+    -d '{"address":"127.0.0.1","port":9200}' \
+    "$REG_URL/api/v1/registry/services/$FIX_NAME/instances")"; then
+  die "注册 $FIX_NAME 到 registry 失败"
+fi
+fix_instance_id="$(jq_get "$reg_resp" '.id' "fixture 注册响应")"
+wait_json_eq "mesh 快照已含 $FIX_NAME" "$MESH_ADMIN_URL/api/v1/mesh/routes" \
+  ".services | has(\"$FIX_NAME\")" "true" 10 1
+
+# ① 默认插件清单（AC-1/AC-12：5 条目同构，h1 enabled）
+plugins_body="$(must_get "$MESH_ADMIN_URL/api/v1/mesh/plugins")"
+[[ "$(jq_get "$plugins_body" '.plugins | length' "插件清单条目数")" == "5" ]] \
+  || { info "原始响应：$plugins_body"; die "插件清单应为 5 条目（h1/h2/h3/a2a/mcp）"; }
+[[ "$(jq_get "$plugins_body" '.plugins[] | select(.name=="h1") | .state' "h1 状态")" == "enabled" ]] \
+  || { info "原始响应：$plugins_body"; die "h1 默认应为 enabled（零回归默认集）"; }
+ok "默认插件清单 5 条目（h1 enabled）"
+
+# ② h2 热接入 + h2c prior-knowledge 经 mesh 转发成功（AC-2/AC-8）
+if ! en_resp="$(curl -fsS -m 5 -X POST "$MESH_ADMIN_URL/api/v1/mesh/plugins/h2/enable")"; then
+  die "POST h2/enable 失败"
+fi
+[[ "$(jq_get "$en_resp" '.state' "h2 enable 响应")" == "enabled" ]] \
+  || { info "原始响应：$en_resp"; die "h2 enable 未生效"; }
+h2c_body="$(curl -fsS -m 5 --http2-prior-knowledge "$MESH_URL/proxy/$FIX_NAME/echo")"
+[[ "$(jq_get "$h2c_body" '.echo' "h2c 转发响应")" == "true" ]] \
+  || { info "原始响应：$h2c_body"; die "h2c prior-knowledge 转发失败"; }
+ok "h2 热接入 + h2c prior-knowledge 转发成功"
+
+# ③ SSE 非缓冲断言（NFR-1：首事件 < 400ms 且事件计数完整）
+sse_start_ms=$(date +%s%3N)
+first_event_ms=""
+sse_events=0
+sse_out="$(mktemp)"
+curl -N -fsS -m 5 --http2-prior-knowledge \
+  -H 'accept: text/event-stream' \
+  "$MESH_URL/proxy/$FIX_NAME/sse?events=5&interval_ms=100" >"$sse_out" &
+sse_curl_pid=$!
+while kill -0 "$sse_curl_pid" 2>/dev/null; do
+  if [[ -z "$first_event_ms" ]] && grep -q '^event:' "$sse_out" 2>/dev/null; then
+    first_event_ms=$(( $(date +%s%3N) - sse_start_ms ))
+  fi
+  [[ -n "$first_event_ms" ]] && sleep 0.05 && continue
+  sleep 0.02
+done
+wait "$sse_curl_pid" 2>/dev/null || true
+sse_events="$(grep -c '^event:' "$sse_out" || true)"
+rm -f "$sse_out"
+if [[ -z "$first_event_ms" ]]; then
+  info "SSE 原始输出为空或未捕获首事件"
+  die "SSE 非缓冲断言失败：未捕获首事件"
+fi
+if (( first_event_ms >= 400 )); then
+  die "SSE 首事件 ${first_event_ms}ms ≥ 400ms（疑似全量缓冲，NFR-1 判据失败）"
+fi
+if [[ "$sse_events" != "5" ]]; then
+  die "SSE 事件计数不完整：期望 5，实际 $sse_events"
+fi
+ok "SSE 非缓冲：首事件 ${first_event_ms}ms（<400ms），事件计数 5/5"
+
+# ④ A2A card 透传 + MIME 原样 + MCP 桩冒烟（AC-5 冒烟级）
+card_body="$(must_get "$MESH_URL/proxy/$FIX_NAME/.well-known/agent-card.json")"
+[[ "$(jq_get "$card_body" '.protocolVersion' "A2A card")" == "1.0" ]] \
+  || { info "原始响应：$card_body"; die "A2A card 透传断言失败"; }
+card_headers="$(curl -fsS -m 5 -o /dev/null -w '%{content_type}' "$MESH_URL/proxy/$FIX_NAME/.well-known/agent-card.json")"
+[[ "$card_headers" == "application/json"* ]] \
+  || { info "原始响应头：$card_headers"; die "A2A card content-type 不符"; }
+mcp_body="$(curl -fsS -m 5 --http2-prior-knowledge -X POST \
+  -H 'mcp-session-id: acceptance-session-1' \
+  -H 'content-type: application/json' -d '{"method":"tools/list"}' \
+  "$MESH_URL/proxy/$FIX_NAME/mcp/stream")"
+grep -q '^event: message' <<<"$mcp_body" || { info "原始响应：$mcp_body"; die "MCP Streamable 桩冒烟失败"; }
+grep -q 'acceptance-session-1' <<<"$mcp_body" || { info "原始响应：$mcp_body"; die "mcp-session-id 透传断言失败"; }
+ok "A2A card 透传 + MCP 桩冒烟（session 头透传）"
+
+# ⑤ 热插拔：全程 PID 不变 + uptime 连续（AC-7 进程级判据）；h2 停用 → 503 → 恢复
+mesh_pid="$(cat "$VELOX_RUN_DIR/velox-mesh.pid")"
+uptime_before="$(jq_get "$(must_get "$MESH_ADMIN_URL/api/v1/mesh/status")" '.uptime_secs' "mesh status")"
+if ! dis_resp="$(curl -fsS -m 5 -X POST "$MESH_ADMIN_URL/api/v1/mesh/plugins/h2/disable")"; then
+  die "POST h2/disable 失败"
+fi
+[[ "$(jq_get "$dis_resp" '.state' "h2 disable 响应")" == "draining" || "$(jq_get "$dis_resp" '.state' "h2 disable 响应")" == "disabled" ]] \
+  || { info "原始响应：$dis_resp"; die "h2 disable 未生效"; }
+# drain 收敛（无在途 → 立即 disabled）
+sleep 1
+dis_code="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 --http2-prior-knowledge "$MESH_URL/proxy/$FIX_NAME/echo" || true)"
+[[ "$dis_code" == "503" ]] \
+  || die "h2 停用后 h2c 请求应 503 protocol_disabled，实际 $dis_code"
+if ! en_resp="$(curl -fsS -m 5 -X POST "$MESH_ADMIN_URL/api/v1/mesh/plugins/h2/enable")"; then
+  die "POST h2/enable（重新启用）失败"
+fi
+[[ "$(jq_get "$en_resp" '.state' "h2 re-enable 响应")" == "enabled" ]] \
+  || { info "原始响应：$en_resp"; die "h2 重新启用失败"; }
+# PID 不变 + uptime 连续递增 + h1 链路复跑不受影响
+mesh_pid_after="$(cat "$VELOX_RUN_DIR/velox-mesh.pid")"
+[[ "$mesh_pid" == "$mesh_pid_after" ]] || die "mesh PID 变化（进程被重启，AC-7 判据失败）"
+uptime_after="$(jq_get "$(must_get "$MESH_ADMIN_URL/api/v1/mesh/status")" '.uptime_secs' "mesh status")"
+(( uptime_after >= uptime_before )) || die "mesh uptime 回退（$uptime_before → $uptime_after，进程疑重启）"
+h1_body="$(must_get "$MESH_URL/proxy/$FIX_NAME/json")"
+[[ "$(jq_get "$h1_body" '.ok' "h1 复跑响应")" == "true" ]] \
+  || { info "原始响应：$h1_body"; die "h1 链路复跑失败（既有链路受影响）"; }
+ok "热插拔全程 PID 不变（$mesh_pid）、uptime 连续（${uptime_before}→${uptime_after}s）、h1 复跑正常"
+
+# ⑥ h3 不进 e2e（02 §6.3 第 6 项；GATE2 N3 留痕：integration 层 quinn loopback
+#    已覆盖 TC-5.x，e2e skip 理由 = 验收环境 UDP/证书变量，最小充分原则）
+info "h3 e2e SKIP（留痕）：integration 层已覆盖（TC-5.1/5.3），验收环境 UDP/证书变量风险——02 §6.3⑥"
+
+# fixture 收尾：注销实例 + 停进程（cleanup 兜底）
+curl -fsS -m 5 -X DELETE "$REG_URL/api/v1/registry/services/$FIX_NAME/instances/$fix_instance_id" \
+  >/dev/null 2>&1 || true
+fixture_pid="$(cat "$VELOX_RUN_DIR/fixture-protocols.pid" 2>/dev/null || true)"
+[[ -n "$fixture_pid" ]] && kill -TERM "$fixture_pid" 2>/dev/null || true
+ok "插件化与多协议冒烟完成（002 段 4.10）"
+
 # ---- 步骤 5：PASS 摘要（EXIT trap 负责收尾） ----
 info "步骤 5/5：全部断言通过"
 ok "════════ velox-demo 验收 PASS ════════"
 info "覆盖：健康检查×6 → 注册/发现（各 1 健康实例）→ 直连 builtin → 配置热更 config_center \
 → mesh 转发一致（via/greeting/instance_id）→ 扩容轮询 LB（6 次 2 实例）→ 链路探测 \
-（报告四步/染色 [vx-probe]×5/两态/游标不受扰动）→ SIGKILL 剔除回落 → SIGTERM 优雅注销"
+（报告四步/染色 [vx-probe]×5/两态/游标不受扰动）→ SIGKILL 剔除回落 → SIGTERM 优雅注销 \
+→ 插件化多协议冒烟（清单 5 条目/h2c 转发/SSE 非缓冲/card+MCP 透传/热插拔 PID 连续）"

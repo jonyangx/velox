@@ -1,0 +1,22 @@
+[package]
+name = "fixture-protocols"
+description = "velox-demo 协议验收假上游（h2c echo / SSE 流 / A2A card / MCP Streamable 桩，:9200）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+velox-common.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

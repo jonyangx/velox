@@ -6,6 +6,7 @@ members = [
     "velox-registry",
     "velox-demo/provider",
     "velox-demo/consumer",
+    "velox-demo/fixture-protocols",
     "velox-common",
 ]
 
