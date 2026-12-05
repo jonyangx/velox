@@ -56,6 +56,7 @@ bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-830
   - F3 instance-concurrency-limit（DONE）：C1/C2 闭合；
   - F4 log-to-common（DONE）：velox-log 重构为 velox-common（log 降格为组件，28 例随迁测试全绿、行为零回退），主实现 `ce84974`；
   - trace-stainings（DONE，2026-12-03，新流水线册 F1）：mesh 调用链路探测（`X-Velox-Trace-Probe: 1` 触发、probe.rs 四步模拟零上游请求、discovery 只读 peek、`[vx-probe]` 染色日志 + JSON 报告），首个 mesh 集成套件 11 例随迁 + acceptance.sh 4.7 探测 e2e 段，全量 167 测试绿；GATE3 一次通过，工件 HEAD `82b850b`。
+  - F2 002-pluggable-protocols（DONE，2026-12-05，新流水线册 F2 ← BRD-004）：数据面多协议支持与协议插件化（h1 内置零回归 / h2 hyper-util trailers 保真 / h3 quinn 同端口+回退链 / A2A 1.0·MCP 2026-07-28 透明代理零 SDK；编译期注册+运行时状态机插件化，`[plugins]`/`[plugins.versions]` 声明-校验，管理面插件 API `:8101`）；GATE2 返工 1 轮（AC-11 版本半边）后 PASS，GATE3 PASS 无保留（T2 251/251、T3 e2e 41 ok/0 FAIL、4.10 全段 5/5）；ADR-0006 先行入库；工件 HEAD `774076e`。
 - **遗留修复流 demo-hygiene**（PASS 留痕）：QA-1/QA-2/BUG-A1 全闭合——demo-consumer `defaults_match_contract` flaky 已由 `434f0c1` env 清理夹具根治、验收脚本跨轮 registry 残留已由 `46e1a84` 修复。
 - **在途**：无。
 - **已知既有问题**：唯一结转未处置项 = F2 的 AC-13 register/deregister 写穿裁决（见上，交上游，处置后 GATE3 复核）；其余已处置（`velox-config/src/limit.rs` 历史 rustfmt 工作树改动已随 e1a8738 远程合并消解；demo flaky 与验收脚本跨轮残留见 demo-hygiene 修复流，均已闭合）。
