@@ -69,15 +69,17 @@ fi
 # ---- clients 门槛（02 §6.6 命令矩阵；full 或 --clients 执行） ----
 declare -A CLIENT_RESULT=()   # lang → PASS / SKIPPED(reason=…)
 
-run_client_gate() {  # $1 = lang；其余 = 门槛命令（在 clients/<lang> 下执行）
+run_client_gate() {  # $1 = lang；其余 = 逐条门槛命令（在 clients/<lang> 下顺序执行，任一失败即 fail）
   local lang="$1"; shift
   info "── clients/$lang 门槛：$* ..."
-  if (cd "clients/$lang" && "$@"); then
-    ok "clients/$lang 门槛通过"
-    CLIENT_RESULT[$lang]="PASS"
-  else
-    die "clients/$lang 门槛失败，请修复后重试"
-  fi
+  local cmd
+  for cmd in "$@"; do
+    if ! (cd "clients/$lang" && eval "$cmd"); then
+      die "clients/$lang 门槛失败（$cmd），请修复后重试"
+    fi
+  done
+  ok "clients/$lang 门槛通过"
+  CLIENT_RESULT[$lang]="PASS"
 }
 
 skip_client_gate() {  # $1 = lang，$2 = 探测失败原因（留痕，不 die、不静默）
@@ -89,7 +91,7 @@ skip_client_gate() {  # $1 = lang，$2 = 探测失败原因（留痕，不 die�
 if [[ "$mode" == full || "$mode" == clients ]]; then
   # Go：守卫 = go version（本机 goenv shim 损坏时显式跳过留痕，不伪造通过）。
   if command -v go >/dev/null 2>&1 && go version >/dev/null 2>&1; then
-    run_client_gate go go build ./... go vet ./... go test ./...
+    run_client_gate go "go build ./..." "go vet ./..." "go test ./..."
   else
     go_probe_reason="go 命令不可用"
     if command -v go >/dev/null 2>&1; then
@@ -104,14 +106,14 @@ if [[ "$mode" == full || "$mode" == clients ]]; then
 
   # Java：守卫 = mvn + java 存在。
   if command -v mvn >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
-    run_client_gate java mvn -B -ntp verify
+    run_client_gate java "mvn -B -ntp verify"
   else
     skip_client_gate java "mvn/java 命令不可用"
   fi
 
   # TypeScript：守卫 = node + npm 存在。
   if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
-    run_client_gate typescript npm ci npm test
+    run_client_gate typescript "npm ci" "npm test"
   else
     skip_client_gate typescript "node/npm 命令不可用"
   fi
