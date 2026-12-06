@@ -206,6 +206,39 @@ v0.1 内存注册表 + TTL 剔除 → v0.2 状态持久化、watch 推送 → v0
 
 ---
 
+## velox-client —— 多语言客户端 SDK 集合
+
+**定位**：多语言官方客户端库集合（Rust/Go/Java/TypeScript/Python），把「如何正确接入 velox」固化为库行为（注册生命周期/自动心跳/发现/watch/配置读取/mesh 调用/降级/错误解析）。**是库制品，不是常驻运行时服务**：无进程、无端口、无新部署单元，拓扑零变化。
+
+### 职责边界
+
+| 做 | 不做 |
+|----|------|
+| 封装三件套既有业务接入面（registry 写面+发现面+watch、config 读面、mesh 数据面 `/proxy`） | 三件套服务端任何改造 |
+| 跨语言行为一致性（语义规格 + 一致断言 S1–S11） | mesh 管理面（:8101）与运维工具封装 |
+| 各语言接入文档与最小示例 | 负载均衡/熔断/服务编排（mesh 已承担） |
+| — | 鉴权/mTLS/多租户（仅留 header 注入点） |
+| — | 公网发布链（v0.x 源码交付） |
+| — | 五语言之外绑定与框架深度集成（后置演进） |
+
+### 部署模型
+
+业务进程内链接（crate / go module / jar / npm 包 / Python 包）；Rust 版 = workspace crate `velox-client`，其余四语 = 仓库根 `clients/{go,java,typescript,python}/` 源码交付。**无进程、无端口**，`scripts/run.sh status` 无新增常驻服务条目。
+
+### API 概览（封装对象）
+
+复用 velox-registry（注册/心跳/注销/发现/watch v0.2）、velox-config（namespace/key 读 + 限流 429）、velox-mesh（数据面 `/proxy/{service}`）既有契约；统一错误契约 `{"code","message"}` 透传稳定 code。权威口径：`velox-mono/docs/specs/003-velox-client/semantic-spec.md` 与 ADR 0007。
+
+### 关键配置
+
+SDK 无服务端配置；客户端设置项（地址/心跳间隔/退避/缓存）见语义规格设置表；默认值对齐三件套缺省（TTL 30s→心跳 10s；registry :8300 / config :8200 / mesh :8100）。
+
+### 演进路线
+
+v0.x：五语 SDK + demo 迁移锚点。后置演进：config 服务端 watch 落地后订阅 API 升级（另立需求流）、框架深度集成、公网发布链、鉴权（header 注入点已预留）。
+
+---
+
 ## velox-demo —— 示例与验收环境
 
 **定位**：提供可运行的示例业务服务（容器化）与端到端验收脚本，验证 mesh / registry / config 协同工作。已建成：`demo-provider` / `demo-consumer` 两个示例服务（注册 + 心跳 + 经 mesh 转发）、`docker-compose.yml` 一键拉起、`scripts/acceptance.sh` 端到端验收，详见 [velox-demo/README.md](../../velox-demo/README.md)。

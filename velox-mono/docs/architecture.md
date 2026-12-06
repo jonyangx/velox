@@ -33,6 +33,8 @@ velox 是一套以 Rust 构建的轻量微服务体系，目标运行环境为**
 └────────────────────────────────────────────────────────────────────┘
 ```
 
+> **接入层（003-velox-client / ADR 0007）**：业务服务通过 velox-client SDK（进程内库，无进程/端口）统一接入三件套——Rust 版为 workspace crate `velox-client/`，其余四语在 `clients/{go,java,typescript,python}/`；SDK 只封装既有 `/api/v1/` HTTP+JSON 契约，服务端三件套零改造，拓扑不变。语义与兼容口径见 `velox-mono/docs/specs/003-velox-client/semantic-spec.md`。
+
 ## 3. 关键设计决策
 
 ### 3.1 velox-mesh 采用宿主机 daemon 的 per-host sidecar 模式
@@ -61,6 +63,7 @@ velox 是一套以 Rust 构建的轻量微服务体系，目标运行环境为**
 | mesh → registry / config | HTTP + JSON | 周期拉取（pull），push 模式留待 v0.3+ |
 | 业务服务 → registry | HTTP + JSON | 注册、心跳、注销 |
 | 业务服务 → config | HTTP + JSON | 拉取配置 |
+| 业务服务 → SDK → 三件套 | HTTP + JSON（`/api/v1/`） | SDK 为进程内库、无端口；封装 registry 注册/心跳/注销/发现/watch、config 读取、mesh 数据面 `/proxy`（见 ADR 0007 / velox-client 子系统） |
 
 > 数据面自 002 起承载多协议：h1/h2/h3 传输 + A2A 1.0 / MCP 2026-07-28 透明代理（协议插件化，见 ADR 0006）；**管理面（mesh `:8101`）与控制面（velox-registry / velox-config 对外 API）保持 HTTP + JSON 不变**。TLS ALPN h2 随 mTLS 后置交付；配置变更推送（长轮询 / watch）与 velox-config 插件下发列入后续演进（需 ADR）。
 

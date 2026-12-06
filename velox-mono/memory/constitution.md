@@ -86,7 +86,7 @@ velox-mono/                       # 项目入口
     ├── architecture.md           # 总体架构
     ├── subsystems.md             # 职责边界（做/不做）
     ├── development.md            # 开发规范
-    ├── adr/                      # 架构决策记录（编号顺延，当前至 0004）
+    ├── adr/                      # 架构决策记录（编号顺延，以目录实际清单为准）
     ├── domains/                  # 领域文档根（[三位编号]-[module_name]/）
     ├── specs/<slug>/             # feature 工件五件套（01-05）
     ├── specs/_pipeline-state.md  # dev-pipeline 自动维护，禁手改禁提交
@@ -95,6 +95,8 @@ velox-mono/                       # 项目入口
 仓库根（workspace 构建根）
 ├── Cargo.toml / Cargo.lock / rust-toolchain.toml
 ├── velox-mesh/ / velox-config/ / velox-registry/ / velox-common/ / velox-demo/
+├── velox-client/                 # 多语言客户端 SDK（Rust 参考实现，workspace crate）
+├── clients/{go,java,typescript,python}/  # 非 Rust 语言 SDK 源码目录
 └── scripts/
 ```
 
@@ -121,12 +123,12 @@ velox-mono/                       # 项目入口
 ### Session 2026-12-03
 
 - #0（自动识别）技术栈/工具链/API/配置/日志/Git 规范：全部取自 `velox-mono/AGENTS.md` 与仓库现状
-- #1 交付门槛全量测试冲突 → 保留项目纪律：提交前四命令全绿（项目化覆盖模板 Final-Delivery 禁令）
+- #1 交付门槛全量测试冲突 → 保留项目纪律：提交前四命令全绿（项目化覆盖模板 Final-Delivery 禁令）；非 Rust 语言 SDK（`clients/<lang>/`）的交付门槛 = 02-architecture §6.6 命令矩阵（Java `mvn -B -ntp verify` / TypeScript `npm ci && npm test` / Python venv 自装 pytest 后 `pytest -m "not cons" -q` / Go `go build && go vet && go test`），由 `scripts/test.sh --clients` 逐语言守卫执行；某语言工具链缺失时显式跳过并留痕（不静默、不失败），该批次 GATE3 前须补验或在遗留问题清单注明
 - #2 TDD 严格度 → 用例先行定稿（GATE2 冻结）+ 实现单测全绿 + bugfix 附回归测试；不强制逐函数 red-green
 - #3 覆盖率门槛 → 不设数字门槛；四命令全绿 + TA 终验轮为底线，基建成熟后 MINOR 增补
 - #4 人工评审 → 不设双人审批硬门槛；以 QA 三关口 + ADR 为评审机制
-- #5 项目入口 → velox-mono 为项目入口（memory/、.eases/、docs 工件落位于此）；构建与 cargo 命令在仓库根执行；仓库根不新增文件/目录
+- #5 项目入口 → velox-mono 为项目入口（memory/、.eases/、docs 工件落位于此）；构建与 cargo 命令在仓库根执行；仓库根不新增文件/目录——例外：宪章 Directory Structure 明文登记的顶层布局项（v1.1.0 增补 `velox-client/`、`clients/`）除外；新增顶层布局仍须走宪章修订
 
 [Always respond in 中文]
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-03 | **Last Amended**: 2026-12-03
+**Version**: 1.1.0 | **Ratified**: 2026-12-03 | **Last Amended**: 2026-12-05

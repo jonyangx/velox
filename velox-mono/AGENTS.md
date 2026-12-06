@@ -13,6 +13,7 @@ velox：以 Rust 构建的轻量微服务体系，目标环境为**单机/少量
 | `../velox-registry/` | velox-registry | 服务注册中心（唯一事实来源） | 8300 |
 | `../velox-demo/` | demo-provider / demo-consumer | 示例与验收环境（非子系统） | 9000 / 9100 |
 | `../velox-common/` | velox-common | 通用基础库（log 组件：rotate + 等级链，非运行时子系统） | — |
+| `../velox-client/` | velox-client | 多语言客户端 SDK 集合（Rust 参考实现 + `clients/{go,java,typescript,python}/`，进程内库，非运行时子系统） | — |
 | `velox-mono/`（本目录） | —（非 crate） | 文档中枢：架构、规范、ADR、specs | — |
 
 核心架构决策（详见 `docs/architecture.md`）：mesh 是**宿主机 daemon**（禁止打进业务容器镜像）；控制面（registry/config）与数据面（mesh）分离，控制面短暂不可用时 mesh 用最后快照只读降级；v0.x 全部 HTTP + JSON。
@@ -24,6 +25,7 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+bash scripts/test.sh --clients               # 非 Rust SDK 门槛（逐语言守卫，工具链缺失显式跳过）
 bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-8300/9000-9100 端口）
 ```
 
