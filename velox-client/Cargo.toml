@@ -1,0 +1,21 @@
+[package]
+name = "velox-client"
+description = "velox 多语言客户端 SDK 的 Rust 参考实现：注册生命周期/自动心跳/服务发现/watch/配置读取/mesh 调用/降级/统一错误契约"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+anyhow.workspace = true
