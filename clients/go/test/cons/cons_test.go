@@ -76,41 +76,104 @@ func TestS1Lifecycle(t *testing.T) {
 		t.Fatalf("Deregister: %v", err)
 	}
 	time.Sleep(200 * time.Millisecond)
-	instances, _ = client.ListInstances(ctx, "cons-go-svc", true)
-	if len(instances) != 0 {
+	// S1③ 注销无残留：registry 在服务最后一个实例注销后删除服务条目
+	// （velox-registry/src/registry.rs:255 既有语义），404 service_not_found 与空列表均判通过。
+	instances, err = client.ListInstances(ctx, "cons-go-svc", true)
+	if err != nil {
+		ve, ok := err.(*velox.VeloxError)
+		if !ok || ve.Kind != velox.KindApi || ve.Code != "service_not_found" {
+			t.Fatalf("post-deregister list: %v", err)
+		}
+	} else if len(instances) != 0 {
 		t.Errorf("residual instances after deregister: %d", len(instances))
 	}
 }
 
-// S3 发现过滤：healthy 过滤正确（实例集由 e2e 编排保证；此处验证过滤行为一致）。
+// S3 发现过滤：自带夹具（2 服务 3 实例；BUG-4 修复：不依赖 S1 注册残留）→
+// 服务列表 / 全量列表 / healthy 过滤正确。静态实例的「不健康」收敛由 registry TTL 决定，
+// 测试窗口内只断言确定性关系（healthy ⊆ 全量、维持心跳实例必在 healthy 列表）。
 func TestS3DiscoveryFilter(t *testing.T) {
 	reg, _, _ := requireCore(t)
-	client, _ := velox.NewClient(velox.WithRegistryEndpoint(reg))
+	client, _ := velox.NewClient(velox.WithRegistryEndpoint(reg),
+		velox.WithHeartbeatTTLSecs(6), velox.WithHeartbeatIntervalSecs(2))
 	defer client.Close()
 	ctx := context.Background()
-	all, err := client.ListInstances(ctx, "cons-go-svc", false)
+	kept, err := client.Register(ctx, velox.NewRegisterRequest("cons-go-svc-a", "127.0.0.1", 9301).
+		WithMetadata("fixture", "kept"))
 	if err != nil {
-		t.Fatalf("ListInstances: %v", err)
+		t.Fatalf("Register kept: %v", err)
 	}
-	healthy, err := client.ListInstances(ctx, "cons-go-svc", true)
+	stale, err := client.Register(ctx, velox.NewRegisterRequest("cons-go-svc-a", "127.0.0.1", 9302).
+		WithMetadata("fixture", "stale"))
+	if err != nil {
+		t.Fatalf("Register stale: %v", err)
+	}
+	svcB, err := client.Register(ctx, velox.NewRegisterRequest("cons-go-svc-b", "127.0.0.1", 9303))
+	if err != nil {
+		t.Fatalf("Register svc-b: %v", err)
+	}
+	// 服务列表包含两个夹具服务。
+	services, err := client.ListServices(ctx)
+	if err != nil {
+		t.Fatalf("ListServices: %v", err)
+	}
+	foundA, foundB := false, false
+	for _, s := range services {
+		if s == "cons-go-svc-a" {
+			foundA = true
+		}
+		if s == "cons-go-svc-b" {
+			foundB = true
+		}
+	}
+	if !foundA || !foundB {
+		t.Errorf("service list missing fixtures: foundA=%v foundB=%v in %v", foundA, foundB, services)
+	}
+	// 全量列表 ⊇ 注册实例。
+	all, err := client.ListInstances(ctx, "cons-go-svc-a", false)
+	if err != nil {
+		t.Fatalf("ListInstances all: %v", err)
+	}
+	seenKept, seenStale := false, false
+	for _, i := range all {
+		if i.ID == kept.ID() {
+			seenKept = true
+		}
+		if i.ID == stale.ID() {
+			seenStale = true
+		}
+	}
+	if !seenKept || !seenStale {
+		t.Errorf("all list missing fixtures: seenKept=%v seenStale=%v in %+v", seenKept, seenStale, all)
+	}
+	// healthy 过滤：⊆ 全量，且维持心跳实例必在列表（注册即心跳，TTL 内必健康）。
+	healthy, err := client.ListInstances(ctx, "cons-go-svc-a", true)
 	if err != nil {
 		t.Fatalf("ListInstances healthy: %v", err)
 	}
 	if len(healthy) > len(all) {
 		t.Errorf("healthy(%d) > all(%d)", len(healthy), len(all))
 	}
-	services, err := client.ListServices(ctx)
-	if err != nil {
-		t.Fatalf("ListServices: %v", err)
-	}
-	found := false
-	for _, s := range services {
-		if s == "cons-go-svc" {
-			found = true
+	keptHealthy := false
+	for _, i := range healthy {
+		if i.ID == kept.ID() {
+			keptHealthy = true
+		}
+		if !i.Healthy {
+			t.Errorf("healthy filter returned unhealthy instance: %+v", i)
 		}
 	}
-	if !found {
-		t.Errorf("service list missing cons-go-svc: %v", services)
+	if !keptHealthy {
+		t.Errorf("heartbeat-maintained instance missing from healthy list: %+v", healthy)
+	}
+	// 收尾清理（服务条目清理 404 容忍，语义同 S1③）。
+	for _, h := range []*velox.InstanceHandle{kept, stale, svcB} {
+		if _, err := client.Deregister(ctx, h); err != nil {
+			ve, ok := err.(*velox.VeloxError)
+			if !ok || ve.Kind != velox.KindApi || ve.Code != "service_not_found" {
+				t.Errorf("cleanup deregister %s: %v", h.Service(), err)
+			}
+		}
 	}
 }
 
@@ -167,7 +230,7 @@ func TestS7MeshInvoke(t *testing.T) {
 	_, _, mesh := requireCore(t)
 	client, _ := velox.NewClient(velox.WithMeshEndpoint(mesh))
 	defer client.Close()
-	resp, err := client.Invoke(context.Background(), velox.NewMeshGet("demo-provider", "greeting"))
+	resp, err := client.Invoke(context.Background(), velox.NewMeshGet("demo-provider", "api/v1/greeting/velox"))
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}

@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.velox.client.registry.Lifecycle;
 import org.velox.client.registry.Lifecycle.InstanceHandle;
 import org.velox.client.registry.RegistryTypes;
 import org.velox.client.registry.RegistryTypes.RegisterRequest;
@@ -76,23 +77,88 @@ class ConsScenariosTest {
       assertTrue(instances.get(0).healthy);
       assertEquals(RegistryTypes.DeregisterOutcome.DEREGISTERED, client.deregister(h));
       Thread.sleep(200);
-      assertEquals(0, client.listInstances("cons-java-svc", true).size(), "注销后无残留");
+      // BUG-3：registry 在服务最后一个实例注销后删除服务条目（既有语义），
+      // 404 service_not_found 与空列表均判通过。
+      try {
+        assertEquals(0, client.listInstances("cons-java-svc", true).size(), "注销后无残留");
+      } catch (VeloxError err) {
+        assertTrue(
+            err.kind() == VeloxError.Kind.API && "service_not_found".equals(err.code()),
+            "注销后复查出现非预期错误: " + err.describe());
+      }
     } finally {
       client.close();
     }
   }
 
-  /** S3 发现过滤：healthy 过滤与服务列表一致。 */
+  /** BUG-4：S3 收尾清理（服务条目清理 404 容忍，语义同 S1③）。 */
+  private void cleanupHandle(VeloxClient client, Lifecycle.InstanceHandle h) {
+    try {
+      client.deregister(h);
+    } catch (VeloxError err) {
+      assertTrue(
+          err.kind() == VeloxError.Kind.API && "service_not_found".equals(err.code()),
+          "清理注销出现非预期错误: " + err.describe());
+    }
+  }
+
+  /** S3 发现过滤：自带夹具（2 服务 3 实例；BUG-4 修复：不依赖 S1 注册残留）→
+   * 服务列表 / 全量列表 / healthy 过滤正确。静态实例的「不健康」收敛由 registry TTL 决定，
+   * 测试窗口内只断言确定性关系（healthy ⊆ 全量、维持心跳实例必在 healthy 列表）。 */
   @Test
-  void s3DiscoveryFilter() {
+  void s3DiscoveryFilter() throws Exception {
     String reg = envOr("VELOX_CONS_REGISTRY", "http://127.0.0.1:8300");
     assumeCore(reg);
-    VeloxClient client = client(reg);
+    VeloxClient client =
+        VeloxClient.ofSettings(
+            VeloxSettings.builder()
+                .registryEndpoint(reg)
+                .heartbeatTtlSecs(6)
+                .heartbeatIntervalSecs(2)
+                .build());
     try {
-      List<RegistryTypes.InstanceView> all = client.listInstances("cons-java-svc", false);
-      List<RegistryTypes.InstanceView> healthy = client.listInstances("cons-java-svc", true);
-      assertTrue(healthy.size() <= all.size());
-      assertTrue(client.listServices().contains("cons-java-svc"));
+      Lifecycle.InstanceHandle kept =
+          client.register(
+              RegisterRequest.of("cons-java-svc-a", "127.0.0.1", 9341)
+                  .withMetadata("fixture", "kept"));
+      Lifecycle.InstanceHandle stale =
+          client.register(
+              RegisterRequest.of("cons-java-svc-a", "127.0.0.1", 9342)
+                  .withMetadata("fixture", "stale"));
+      Lifecycle.InstanceHandle svcB =
+          client.register(RegisterRequest.of("cons-java-svc-b", "127.0.0.1", 9343));
+      try {
+        List<String> services = client.listServices();
+        assertTrue(services.contains("cons-java-svc-a"), "service list missing svc-a: " + services);
+        assertTrue(services.contains("cons-java-svc-b"), "service list missing svc-b: " + services);
+        List<RegistryTypes.InstanceView> all = client.listInstances("cons-java-svc-a", false);
+        boolean seenKept = false;
+        boolean seenStale = false;
+        for (RegistryTypes.InstanceView i : all) {
+          if (i.id.equals(kept.id())) {
+            seenKept = true;
+          }
+          if (i.id.equals(stale.id())) {
+            seenStale = true;
+          }
+        }
+        assertTrue(seenKept, "all list missing kept: " + all);
+        assertTrue(seenStale, "all list missing stale: " + all);
+        List<RegistryTypes.InstanceView> healthy = client.listInstances("cons-java-svc-a", true);
+        assertTrue(healthy.size() <= all.size(), "healthy ⊆ 全量");
+        boolean keptHealthy = false;
+        for (RegistryTypes.InstanceView i : healthy) {
+          assertTrue(i.healthy, "healthy 过滤只返回健康实例");
+          if (i.id.equals(kept.id())) {
+            keptHealthy = true;
+          }
+        }
+        assertTrue(keptHealthy, "维持心跳实例必在 healthy 列表: " + healthy);
+      } finally {
+        cleanupHandle(client, kept);
+        cleanupHandle(client, stale);
+        cleanupHandle(client, svcB);
+      }
     } finally {
       client.close();
     }
@@ -151,7 +217,7 @@ class ConsScenariosTest {
     try {
       var resp =
           client.invoke(
-              org.velox.client.mesh.MeshApi.MeshRequest.get("demo-provider", "greeting"));
+              org.velox.client.mesh.MeshApi.MeshRequest.get("demo-provider", "api/v1/greeting/velox"));
       assertEquals(200, resp.status);
     } finally {
       client.close();

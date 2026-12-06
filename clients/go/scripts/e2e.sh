@@ -31,6 +31,9 @@ else
 fi
 
 cleanup() {
+  if [[ -n "${CHURN_PID:-}" ]]; then
+    kill "$CHURN_PID" 2>/dev/null || true
+  fi
   if [[ "$started_here" == 1 ]]; then
     info "停止本脚本启动的核心..."
     "$REPO_ROOT/scripts/run.sh" stop || true
@@ -38,7 +41,34 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ---- ② 跑本语言 cons 测试（cons 构建标签门控）----
+# ---- ② cons fixture 与变更注入编排（S6 依赖 fixture；S5 依赖 cons-churn 注入，BUG-5）----
+if command -v curl >/dev/null 2>&1; then
+  curl -fsS -m 2 -X PUT "http://127.0.0.1:8200/api/v1/config/cons-fixture/greeting" \
+    -H 'Content-Type: application/json' -d '"hello-cons"' >/dev/null 2>&1 || \
+    warn "cons fixture 写入失败（S6 可能跳过断言）"
+fi
+# S5 变更注入（BUG-5）：后台对 cons-churn 做注册/注销循环，驱动 watch index 变化
+# （注册→注销 = 两次 index 变更；循环持续到脚本收尾 kill）。
+churn_loop() {
+  local resp id
+  while :; do
+    if resp="$(curl -fsS -m 2 -X POST "http://127.0.0.1:8300/api/v1/registry/services/cons-churn/instances" \
+        -H 'Content-Type: application/json' \
+        -d '{"address":"127.0.0.1","port":9299,"metadata":{"source":"cons-churn"}}' 2>/dev/null)"; then
+      id="$(printf '%s' "$resp" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+      sleep 0.6
+      if [[ -n "$id" ]]; then
+        curl -fsS -m 2 -X DELETE \
+          "http://127.0.0.1:8300/api/v1/registry/services/cons-churn/instances/$id" >/dev/null 2>&1 || true
+      fi
+    fi
+    sleep 0.6
+  done
+}
+churn_loop &
+CHURN_PID=$!
+
+# ---- ③ 跑本语言 cons 测试（cons 构建标签门控）----
 if ! command -v go >/dev/null 2>&1; then
   # 与 scripts/test.sh 守卫同口径：工具链缺失显式留痕（补验命令见 README）
   warn "CLIENT_GATE_SKIPPED lang=go reason=go toolchain not available（goenv shim 损坏）—— cons 未执行，补验：修复 goenv 后 cd clients/go && go test -tags=cons ./test/cons/"

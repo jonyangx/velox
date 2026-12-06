@@ -64,8 +64,19 @@ async fn s1_lifecycle() {
         DeregisterOutcome::Deregistered
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let gone = client.list_instances("cons-rust", false).await.unwrap();
-    assert!(!gone.iter().any(|i| i.id == handle.id()), "S1③ 注销无残留");
+    // S1③ 注销无残留：registry 在服务最后一个实例注销后删除服务条目
+    // （velox-registry/src/registry.rs:255 既有语义），404 service_not_found 与空列表均判通过。
+    match client.list_instances("cons-rust", false).await {
+        Ok(gone) => {
+            assert!(!gone.iter().any(|i| i.id == handle.id()), "S1③ 注销无残留");
+        }
+        Err(e) => {
+            assert!(
+                e.code() == Some("service_not_found"),
+                "S1③ 注销后复查出现非预期错误: {e}"
+            );
+        }
+    }
     client.close().await;
 }
 
@@ -146,6 +157,12 @@ async fn s4_snapshot_cache() {
         .build()
         .unwrap();
     let client = VeloxClient::new(settings).unwrap();
+    // BUG-6 修复：S4 自备夹具——先注册/预热 cons-svc-a（服务由 S3 注册但 S3 末段已注销，
+    // 场景不得依赖测试间顺序），收尾注销并容忍服务条目清理 404。
+    let fixture = client
+        .register(RegisterRequest::new("cons-svc-a", "127.0.0.1", 19006))
+        .await
+        .unwrap();
     let first = client
         .list_instances_cached("cons-svc-a", false)
         .await
@@ -158,6 +175,10 @@ async fn s4_snapshot_cache() {
     assert!(!second.degraded);
     let refreshed = client.refresh_instances("cons-svc-a", false).await.unwrap();
     assert_eq!(refreshed.len(), second.data.len(), "S4② 显式刷新生效");
+    assert_eq!(
+        client.deregister(&fixture).await.unwrap(),
+        DeregisterOutcome::Deregistered
+    );
     client.close().await;
 }
 
@@ -220,7 +241,7 @@ async fn s7_mesh_invoke() {
     }
     let client = VeloxClient::new(live_settings()).unwrap();
     match client
-        .mesh_invoke(MeshRequest::get("demo-provider", "greeting"))
+        .mesh_invoke(MeshRequest::get("demo-provider", "api/v1/greeting/velox"))
         .await
     {
         Ok(resp) => assert!((200..300).contains(&resp.status), "S7① 2xx 业务响应"),
