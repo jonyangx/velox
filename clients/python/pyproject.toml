@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "velox-client"
+version = "0.1.0"
+description = "velox 多语言客户端 SDK 的 Python 实现：注册生命周期/自动心跳/服务发现/watch/配置读取/mesh 调用/降级/统一错误契约"
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.27"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools]
+packages = ["velox_client"]
+
+[tool.pytest.ini_options]
+markers = [
+  "cons: 跨语言一致断言场景（需核心三件套，gate 以 -m 'not cons' 排除）",
+]
