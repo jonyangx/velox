@@ -30,3 +30,14 @@ data/
 .run/
 logs/
 dist/
+
+# 非 Rust 语言 SDK 构建产物（clients/；锁文件 go.sum/package-lock.json 入库）
+clients/typescript/node_modules/
+clients/typescript/dist/
+clients/python/.venv/
+clients/python/__pycache__/
+clients/python/**/__pycache__/
+clients/python/*.egg-info/
+clients/python/build/
+clients/java/target/
+
