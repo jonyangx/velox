@@ -1,6 +1,5 @@
 //! 领域错误类型（thiserror）：注册生命周期与经 velox-mesh 调用上游。
 //!
-//! LifecycleError 发生在后台任务中，由任务记录日志并重试，不进入 HTTP 响应路径；
 //! MeshCallError 是请求处理路径的错误，实现 IntoResponse 统一映射为 502。
 
 use axum::http::StatusCode;
@@ -8,19 +7,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use thiserror::Error;
-
-/// 与 velox-registry 交互失败的领域错误。
-#[derive(Debug, Error)]
-pub enum LifecycleError {
-    #[error("registry {endpoint} 不可达：{source}")]
-    RegistryUnreachable {
-        endpoint: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("registry 返回异常响应（{url}）：status {status}")]
-    RegistryRejected { url: String, status: u16 },
-}
 
 /// 经 velox-mesh 调用 demo-provider 失败的领域错误。
 ///

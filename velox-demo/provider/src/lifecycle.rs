@@ -1,35 +1,39 @@
-//! 服务注册与心跳：向 velox-registry 注册本实例并维持心跳，关停时注销。
+//! 服务注册与心跳：demo-provider 的注册面已迁移到 velox-client SDK（FR-11 / ADR 0007）。
 //!
-//! 这是"服务提供方"角色的核心职责。注册带退避重试（registry 可能晚于本服务启动）；
-//! 心跳周期必须小于 registry 的 TTL，否则实例会被判定失联并剔除。
+//! 本模块退化为薄适配层：保留 `Lifecycle::new/instance_id/run` 既有接口（api.rs / main.rs 接线不变），
+//! 手写 HTTP 注册/心跳/注销逻辑全部由 SDK 承担（内置心跳任务 TTL/3、退避、优雅注销）。
 
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use tokio::sync::watch;
-use tracing::{info, warn};
 use uuid::Uuid;
+use velox_client::{ClientSettings, RegisterRequest, VeloxClient};
 
 use crate::config::RegistryConfig;
-use crate::error::LifecycleError;
 
-#[derive(Debug, serde::Deserialize)]
-struct RegisterResponse {
-    id: Uuid,
-}
-
+/// demo 生命周期适配层（SDK 调用包装；无手写 HTTP 逻辑）。
 pub struct Lifecycle {
+    /// SDK 客户端（注册生命周期由 SDK 内置心跳任务承担）。
+    client: VeloxClient,
+    /// 本实例注册配置（供 run 构造注册请求）。
     cfg: RegistryConfig,
-    http: reqwest::Client,
-    /// 注册成功后的实例 id（注册失败期间为 None）
+    /// 注册成功后的实例 id（注册失败期间为 None）；UUID 字符串形态，对外保持既有 API。
     instance_id: RwLock<Option<Uuid>>,
 }
 
 impl Lifecycle {
-    pub fn new(cfg: RegistryConfig, http: reqwest::Client) -> Self {
+    /// 构造适配层；保留 `http` 参数仅为兼容既有 main.rs 接线（SDK 自带连接池，不使用该参数）。
+    pub fn new(cfg: RegistryConfig, _http: reqwest::Client) -> Self {
+        let settings = ClientSettings::builder()
+            .registry_endpoint(cfg.endpoint.clone())
+            .heartbeat_interval_secs(cfg.heartbeat_interval_secs)
+            .build()
+            .unwrap_or_else(|e| panic!("demo-provider SDK 设置非法：{e}"));
+        // main.rs 装配期构造失败属于启动期配置错误（章程允许带信息的 expect/panic）。
+        let client = VeloxClient::new(settings).expect("demo-provider SDK 初始化失败");
         Self {
+            client,
             cfg,
-            http,
             instance_id: RwLock::new(None),
         }
     }
@@ -39,141 +43,42 @@ impl Lifecycle {
         *self.instance_id.read().unwrap()
     }
 
-    pub async fn register(&self) -> Result<Uuid, LifecycleError> {
-        let url = format!(
-            "{}/api/v1/registry/services/{}/instances",
-            self.cfg.endpoint, self.cfg.service_name
-        );
-        let body = serde_json::json!({
-            "address": self.cfg.advertise_host,
-            "port": self.cfg.advertise_port,
-            "metadata": {
-                "role": "provider",
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-        });
-        let resp = self
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|source| LifecycleError::RegistryUnreachable {
-                endpoint: self.cfg.endpoint.clone(),
-                source,
-            })?;
-        if !resp.status().is_success() {
-            return Err(LifecycleError::RegistryRejected {
-                url,
-                status: resp.status().as_u16(),
-            });
-        }
-        let parsed: RegisterResponse =
-            resp.json()
-                .await
-                .map_err(|source| LifecycleError::RegistryUnreachable {
-                    endpoint: self.cfg.endpoint.clone(),
-                    source,
-                })?;
-        *self.instance_id.write().unwrap() = Some(parsed.id);
-        Ok(parsed.id)
-    }
-
-    pub async fn heartbeat(&self, id: Uuid) -> Result<(), LifecycleError> {
-        let url = format!(
-            "{}/api/v1/registry/services/{}/instances/{}/heartbeat",
-            self.cfg.endpoint, self.cfg.service_name, id
-        );
-        self.send_ok(&url, reqwest::Method::PUT).await
-    }
-
-    pub async fn deregister(&self, id: Uuid) -> Result<(), LifecycleError> {
-        let url = format!(
-            "{}/api/v1/registry/services/{}/instances/{}",
-            self.cfg.endpoint, self.cfg.service_name, id
-        );
-        self.send_ok(&url, reqwest::Method::DELETE).await
-    }
-
-    async fn send_ok(&self, url: &str, method: reqwest::Method) -> Result<(), LifecycleError> {
-        let resp = self
-            .http
-            .request(method, url)
-            .send()
-            .await
-            .map_err(|source| LifecycleError::RegistryUnreachable {
-                endpoint: self.cfg.endpoint.clone(),
-                source,
-            })?;
-        if !resp.status().is_success() {
-            return Err(LifecycleError::RegistryRejected {
-                url: url.to_string(),
-                status: resp.status().as_u16(),
-            });
-        }
-        Ok(())
-    }
-
-    /// 常驻任务：注册（退避重试）→ 心跳 → 收到关停信号后注销并返回。
-    ///
-    /// 通过 `shutdown` 通道实现优雅退出（开发规范第 3.3 节）。
+    /// 注册并维持心跳（SDK 内置），等待关停信号后显式注销 + close。
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        // 注册循环：成功或关停二者其一
-        let mut backoff_secs = 1u64;
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow_and_update() {
-                        info!("关停信号到达，注册尚未完成，跳过注册");
-                        return;
-                    }
-                }
-                res = self.register() => match res {
-                    Ok(id) => {
-                        info!(instance = %id, service = %self.cfg.service_name, "registered to velox-registry");
-                        break;
-                    }
-                    Err(e) => {
-                        warn!(error = %e, retry_in_secs = backoff_secs, "注册失败，稍后重试");
-                        tokio::select! {
-                            _ = shutdown.changed() => {
-                                if *shutdown.borrow_and_update() { return; }
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                        }
-                        backoff_secs = (backoff_secs * 2).min(15);
+        let req = RegisterRequest::new(
+            self.cfg.service_name.clone(),
+            self.cfg.advertise_host.clone(),
+            self.cfg.advertise_port,
+        )
+        .with_metadata("role", "provider")
+        .with_metadata("version", env!("CARGO_PKG_VERSION"));
+
+        // registry 可能晚于本服务启动：写路径默认 1 次快速失败，业务侧重试（行为不变）。
+        let handle = loop {
+            match self.client.register(req.clone()).await {
+                Ok(handle) => break Some(handle),
+                Err(err) => {
+                    tracing::warn!(error = %err, "SDK 注册失败，1s 后重试");
+                    tokio::select! {
+                        _ = shutdown.changed() => break None,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                     }
                 }
             }
-        }
-        let Some(id) = self.instance_id() else {
+        };
+        let Some(handle) = handle else {
+            self.client.close().await;
             return;
         };
-
-        // 心跳循环
-        let mut ticker =
-            tokio::time::interval(Duration::from_secs(self.cfg.heartbeat_interval_secs.max(1)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // 丢弃 interval 立即触发的首个 tick（注册时已视为活跃）
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow_and_update() {
-                        break;
-                    }
-                }
-                _ = ticker.tick() => {
-                    if let Err(e) = self.heartbeat(id).await {
-                        warn!(error = %e, instance = %id, "心跳失败，下个周期重试");
-                    }
-                }
-            }
+        if let Ok(id) = Uuid::parse_str(handle.id()) {
+            *self.instance_id.write().unwrap() = Some(id);
         }
-
-        // 优雅退出：尽力注销，失败不阻断进程退出（registry 会按 TTL 剔除兜底）
-        match self.deregister(id).await {
-            Ok(()) => info!(instance = %id, "已注销实例（优雅退出）"),
-            Err(e) => warn!(error = %e, instance = %id, "注销失败，等待 registry 按 TTL 剔除"),
+        // 心跳由 SDK 内置任务按 heartbeat_interval_secs 自动维持；此处仅等待关停信号。
+        let _ = shutdown.changed().await;
+        match self.client.deregister(&handle).await {
+            Ok(outcome) => tracing::info!(?outcome, "SDK 优雅注销完成"),
+            Err(err) => tracing::warn!(error = %err, "SDK 注销失败（TTL 兜底）"),
         }
+        self.client.close().await;
     }
 }

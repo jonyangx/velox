@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 velox-common.workspace = true
+velox-client.workspace = true
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true

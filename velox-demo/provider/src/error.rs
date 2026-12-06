@@ -4,19 +4,6 @@
 
 use thiserror::Error;
 
-/// 与 velox-registry 交互失败的领域错误。
-#[derive(Debug, Error)]
-pub enum LifecycleError {
-    #[error("registry {endpoint} 不可达：{source}")]
-    RegistryUnreachable {
-        endpoint: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("registry 返回异常响应（{url}）：status {status}")]
-    RegistryRejected { url: String, status: u16 },
-}
-
 /// 与 velox-config 交互失败的领域错误。
 #[derive(Debug, Error)]
 pub enum ConfigFetchError {
