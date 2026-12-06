@@ -198,14 +198,18 @@ func (c *Client) attemptOnce(ctx context.Context, method, url string, target Inj
 func (c *Client) doJSON(ctx context.Context, method, url string, target InjectTarget,
 	operation string, body interface{}, policy RetryPolicy, timeout time.Duration, out interface{}) *VeloxError {
 	var raw []byte
+	var explicit http.Header
 	if body != nil {
 		enc, err := json.Marshal(body)
 		if err != nil {
 			return invalidParam("request_body", err.Error())
 		}
 		raw = enc
+		// JSON 请求体必须带 content-type（真实 registry 的 axum Json 提取器按 content-type 判定）。
+		explicit = http.Header{}
+		explicit.Set("Content-Type", "application/json")
 	}
-	resp := c.execute(ctx, method, url, target, operation, nil, raw, policy, timeout)
+	resp := c.execute(ctx, method, url, target, operation, explicit, raw, policy, timeout)
 	if resp.Err != nil {
 		return resp.Err
 	}

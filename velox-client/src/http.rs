@@ -197,9 +197,16 @@ impl HttpLayer {
             ),
             None => None,
         };
+        // JSON 请求体必须带 content-type（真实 registry 的 axum Json 提取器按 content-type 判定，
+        // 缺失会 415 UnknownResponse——mock 不校验故单测不能暴露此缺陷）。
+        let explicit = if raw_body.is_some() {
+            Some(json_content_type())
+        } else {
+            None
+        };
         let (status, _headers, bytes) = self
             .execute(
-                method, url, target, operation, None, raw_body, policy, timeout,
+                method, url, target, operation, explicit, raw_body, policy, timeout,
             )
             .await?;
         if !status.is_success() {
