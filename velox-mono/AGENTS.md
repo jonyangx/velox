@@ -49,7 +49,7 @@ bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-830
 - 一次 PR 只做一件事；架构级改动先补 ADR（`docs/adr/`）再动代码；
 - **不提交**：运行数据（`logs/`、`data/`）、`docs/specs/_pipeline-state.md`（流水线自动维护）、`docs/brd/`（未跟踪内容，不触碰）。
 
-## 项目记忆（截至 2026-12-03，动态信息，过时请更新）
+## 项目记忆（截至 2026-12-07，动态信息，过时请更新）
 
 - **演进阶段**：v0.1 骨架 + v0.2 部分能力已落地（registry 持久化 + watch、config 并发限流 + SQLite 存储、全子系统日志轮转经 velox-common log 组件）；F4 已将 velox-log 重构为通用基础库 velox-common（log 降格为首个组件）。
 - **已完成 feature**（dev-pipeline 验收，工件在 `docs/specs/<slug>/`；2026-11-27 QA 批量复审后全部终态）：
@@ -59,9 +59,10 @@ bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-830
   - F4 log-to-common（DONE）：velox-log 重构为 velox-common（log 降格为组件，28 例随迁测试全绿、行为零回退），主实现 `ce84974`；
   - trace-stainings（DONE，2026-12-03，新流水线册 F1）：mesh 调用链路探测（`X-Velox-Trace-Probe: 1` 触发、probe.rs 四步模拟零上游请求、discovery 只读 peek、`[vx-probe]` 染色日志 + JSON 报告），首个 mesh 集成套件 11 例随迁 + acceptance.sh 4.7 探测 e2e 段，全量 167 测试绿；GATE3 一次通过，工件 HEAD `82b850b`。
   - F2 002-pluggable-protocols（DONE，2026-12-05，新流水线册 F2 ← BRD-004）：数据面多协议支持与协议插件化（h1 内置零回归 / h2 hyper-util trailers 保真 / h3 quinn 同端口+回退链 / A2A 1.0·MCP 2026-07-28 透明代理零 SDK；编译期注册+运行时状态机插件化，`[plugins]`/`[plugins.versions]` 声明-校验，管理面插件 API `:8101`）；GATE2 返工 1 轮（AC-11 版本半边）后 PASS，GATE3 PASS 无保留（T2 251/251、T3 e2e 41 ok/0 FAIL、4.10 全段 5/5）；ADR-0006 先行入库；工件 HEAD `774076e`。
+  - F3 003-velox-client（DONE，2026-12-07，新流水线册 F3 ← BRD-005）：多语言客户端 SDK 子系统（`velox-client/` Rust 参考实现 + `clients/{go,java,typescript,python}/` 四语 SDK，行为一致平移 semantic-spec 冻结口径：registry 生命周期/发现快照降级/watch 四分支、config 轮询与限流 429、mesh 代理封装、统一错误契约 `{"code","message"}`）；demo provider/consumer 迁移复用客户端（净 -196 行，消解 lifecycle 重复）；`scripts/test.sh --clients` 门槛段（Python venv 守卫、go 缺失守卫跳过留痕+补验口径）；治理先行入库（subsystems 条目 + ADR-0007 + 宪章 v1.1.0 + AGENTS 双同步）；五语单测 492 例 + CONS 场景 + 四语 e2e；TA-E 常规轮不通过（6 项测试编排层缺陷 BUG-1~6）→ DA 修复 1 轮（修复预算 1/2）全闭合，复验/终验通过、GATE3 有条件通过（QA 独立复跑 Rust 280 绿 + acceptance.sh 41 ok；放行条件 QA-1~4 均不阻塞）；工件 HEAD `8f41f3c`（已合并 develop 并推送）。
 - **遗留修复流 demo-hygiene**（PASS 留痕）：QA-1/QA-2/BUG-A1 全闭合——demo-consumer `defaults_match_contract` flaky 已由 `434f0c1` env 清理夹具根治、验收脚本跨轮 registry 残留已由 `46e1a84` 修复。
 - **在途**：无。
-- **已知既有问题**：唯一结转未处置项 = F2 的 AC-13 register/deregister 写穿裁决（见上，交上游，处置后 GATE3 复核）；其余已处置（`velox-config/src/limit.rs` 历史 rustfmt 工作树改动已随 e1a8738 远程合并消解；demo flaky 与验收脚本跨轮残留见 demo-hygiene 修复流，均已闭合）。
+- **已知既有问题**：唯一结转未处置项 = F2 的 AC-13 register/deregister 写穿裁决（见上，交上游，处置后 GATE3 复核）；003 放行条件 QA-1~4 按责任工序跟踪闭合（QA-1 goenv shim 环境修复 `brew reinstall goenv && goenv rehash`、QA-2 S3 短 TTL 强断言口径、QA-3 NFR-3 严格线程计数、QA-4 002 mesh probe flaky 观察项），均不阻塞放行；另有 `velox-client` settings_and_retry 套件全仓并行首跑 1 例偶发失败（负载敏感，隔离+全仓复跑 4 连绿，观察项，复发则立 BUG）；其余已处置（`velox-config/src/limit.rs` 历史 rustfmt 工作树改动已随 e1a8738 远程合并消解；demo flaky 与验收脚本跨轮残留见 demo-hygiene 修复流，均已闭合）。
 - **职责边界变更流程**：先改 `docs/subsystems.md` 并提交 ADR，再动代码。禁止静默偏离规范。
 
 ## 更多文档
@@ -97,15 +98,17 @@ velox 的知识中枢与工程入口，**非 crate、无运行时代码**。是�
 5. 本目录不新增任何可编译代码或运行时配置；
 6. 本目录为**项目入口**（2026-12-03 起）：`memory/constitution.md`（项目宪章）与 `.eases/`（变更证据）落位于此，构建/cargo 命令仍在仓库根执行。
 
-### 目录记忆（截至 2026-12-03，动态信息，过时请更新）
+### 目录记忆（截至 2026-12-07，动态信息，过时请更新）
 
-- 项目宪章已初始化：`memory/constitution.md` v1.0.0（2026-12-03，Ratified 同日），ease-spec/dev-pipeline 治理基线；四项项目化裁决（交付门槛四命令全绿、用例先行非严格 TDD、不设覆盖率门槛、QA 关口替代双人审批）见章程 Clarifications；
+- 项目宪章已初始化：`memory/constitution.md` **v1.1.0**（2026-12-03 Ratified，2026-12-06 修订：Directory Structure 增 `velox-client/`、`clients/`、Clarifications #1 增补非 Rust SDK 门槛矩阵，随 ADR-0007 入库），ease-spec/dev-pipeline 治理基线；四项项目化裁决（交付门槛四命令全绿、用例先行非严格 TDD、不设覆盖率门槛、QA 关口替代双人审批）见章程 Clarifications；
 - feature 工件现状（2026-11-27 QA 批量复审后终态）：
   - `specs/addlog/` 五件套齐全，05-acceptance **PASS**（F1=DONE）；
   - `specs/registry-persistence-watch/` 五件套齐全，05-acceptance **CONDITIONAL**（F2 终态维持：条件①②④⑤已闭合结清，唯一结转=AC-13 register/deregister 写穿裁决交上游，处置后 GATE3 复核）；
   - `specs/instance-concurrency-limit/` 五件套齐全，05-acceptance **DONE**（F3 终态：C1/C2 闭合）；
   - `specs/log-to-common/` 七件套齐全（五件套 + 01/02 评审记录），05-acceptance **PASS**（F4=DONE，终验覆盖 `ce84974`）；
   - `specs/001-trace-stainings/` 七件套齐全（五件套 + 01/02 评审记录），05-acceptance **PASS**（trace-stainings 终态，GATE3 一次通过，区间 `c7a953c..82b850b`；BRD 原件 `docs/brd/003-trace-stainings.md`，编号映射按章程登记）；
+  - `specs/002-pluggable-protocols/` 七件套齐全（五件套 + 01/02 评审记录），05-acceptance **PASS**（002 终态，GATE3 PASS，区间 `f0295a5..774076e`；BRD 原件 `docs/brd/004-pluggable-protocols.md`）；
+  - `specs/003-velox-client/` 七件套齐全（五件套 + 01/02 评审记录 + semantic-spec v1.0），05-acceptance **CONDITIONAL**（003 终态，GATE3 有条件通过，QA-1~4 不阻塞；区间 `ab95c5e..8f41f3c`；BRD 原件 `docs/brd/005-velox-client.md`）；
   - `specs/demo-hygiene/` 新增 04+05 两件（遗留修复流留痕，无 01-03 工件），05-acceptance **PASS**（QA-1/QA-2/BUG-A1 全闭合：demo flaky 由 `434f0c1` 根治、验收脚本跨轮 registry 残留由 `46e1a84` 修复）；
 - 上述 04/05 报告已随 docs 收口提交 `cf75e33` 入库；提交区间与裁决细节见 `_pipeline-state.md`（只读）；
 - 文档引用 velox-log 的位置同步已完成：ADR-0002 顶部注记指向 ADR-0003；development.md 与 subsystems.md 活文档零 velox-log 残留（2026-11-27 核实）。
