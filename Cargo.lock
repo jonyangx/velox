@@ -1752,6 +1752,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "velox-common",
 ]
 
 [[package]]
@@ -1759,10 +1760,14 @@ name = "velox-common"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "serde",
+ "serde_json",
+ "tokio",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1823,6 +1828,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",

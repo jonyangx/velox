@@ -3,20 +3,14 @@
 //! 职责边界（见 velox-mono/docs/subsystems.md）：只做配置存储与读取，
 //! 不做服务发现、不做配置校验规则。main 只负责装配。
 
-mod api;
-mod cache;
-mod config;
-mod error;
-mod limit;
-mod store;
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tracing::info;
 
-use crate::config::Config;
-use crate::store::Store;
+use velox_config::api;
+use velox_config::config::Config;
+use velox_config::store::Store;
 
 fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()

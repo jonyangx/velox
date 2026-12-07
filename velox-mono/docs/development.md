@@ -95,10 +95,17 @@ tests/           # 集成测试（起真实 server 打 HTTP）
 
 ## 6. 测试规范
 
-- 领域逻辑：单元测试与实现同文件（`#[cfg(test)] mod tests`），覆盖正常路径 + 边界 + 并发；
-- HTTP API：集成测试放 `tests/`，用 `axum::Router` 直接起测试服务，不占真实端口；
+测试体系按三层金字塔互补分层：
+
+- **单元测试（领域逻辑）**：与实现同文件（`#[cfg(test)] mod tests`），覆盖正常路径 + 边界 + 并发；
+- **子系统级隔离 E2E（接口与全流程 + 依赖全 Mock）**：
+  - 覆盖范围：`velox-mesh`、`velox-config`、`velox-registry`、`velox-client`（Rust + Go/Java/TypeScript/Python 五语）；`velox-common` 保持基础库单测定位，在运行时子系统隔离 E2E 中通过 `velox-common` `feature = "test-support"` 提供的内存日志假 sink 接缝隔离磁盘副作用并断言日志埋点；
+  - 隔离纪律：测试任一子系统时**严禁连接或启动其他真实子系统进程**；跨进程上下游一律使用本地动态空闲端口（`127.0.0.1:0`）的契约 Mock Server（Rust 侧统一沉淀在 `velox-common/src/test_support/mocks.rs`），非 Rust 四语 SDK 各自使用标准库本地回环 HTTP Mock；Mock 响应体与错误码必须严格对齐 `velox-mono/docs/subsystems.md` 与 `velox-mono/docs/specs/003-velox-client/semantic-spec.md`；
+  - 命名与落位：Rust 子系统隔离 E2E 统一置于 `<crate>/tests/e2e_isolated.rs`（进程内 `127.0.0.1:0` 为主力 + 关键生命周期真实 binary 子进程补充）；四语 SDK 置于各自 `test/e2e/` 或 `tests/e2e/`；总索引见 `velox-mono/docs/specs/004-subsystem-isolated-e2e/03-test-cases.md`；
+  - 默认门槛：全部隔离 E2E 套件纳入 `cargo test --workspace` 与 `bash scripts/test.sh --clients` 必跑；
+- **跨子系统真实联调验收（System E2E）**：统一走 `velox-demo/scripts/acceptance.sh`（占用 8100–8300 / 9000–9100 端口），与单子系统隔离 E2E 互补保留；
 - 每个子系统的 README 中的 API 示例必须有对应集成测试佐证；
-- CI 门槛：fmt + clippy + build + test 全绿。
+- CI 门槛：fmt + clippy + build + test（及 `scripts/test.sh --clients`）全绿。
 
 ## 7. Git 工作流
 

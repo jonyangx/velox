@@ -35,5 +35,6 @@ bytes.workspace = true
 tower.workspace = true
 
 [dev-dependencies]
+velox-common = { workspace = true, features = ["test-support"] }
 # h3 测试证书运行期生成（含 IP SAN），产物不入库（OP-9 关口答复；02 §4.11）
 rcgen = "0.13"

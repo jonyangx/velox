@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "tsc -p tsconfig.json && node --test dist/test/unit/"
+    "test": "tsc -p tsconfig.json && node --test dist/test/unit/ dist/test/e2e/"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",

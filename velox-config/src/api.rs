@@ -22,7 +22,7 @@ use crate::store::Store;
 ///
 /// healthz 豁免（Q1）由结构保证：它注册在该层之外，业务池饱和时探针不受影响，
 /// 且不为探针放宽业务上限（单一信号量，无第二名额池）。
-pub(crate) fn limit_routes<S>(limit: ConcurrencyLimit, routes: Router<S>) -> Router<S>
+pub fn limit_routes<S>(limit: ConcurrencyLimit, routes: Router<S>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {

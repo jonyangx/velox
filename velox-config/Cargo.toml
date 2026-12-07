@@ -21,6 +21,7 @@ thiserror.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]
+velox-common = { workspace = true, features = ["test-support"] }
 uuid.workspace = true
 tower.workspace = true
 reqwest.workspace = true

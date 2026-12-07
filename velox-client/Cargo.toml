@@ -17,5 +17,6 @@ tracing.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
+velox-common = { workspace = true, features = ["test-support"] }
 axum.workspace = true
 anyhow.workspace = true

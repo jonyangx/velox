@@ -18,4 +18,5 @@ packages = ["velox_client"]
 [tool.pytest.ini_options]
 markers = [
   "cons: 跨语言一致断言场景（需核心三件套，gate 以 -m 'not cons' 排除）",
+  "e2e: Python SDK 子系统级隔离 E2E 套件（本地回环 Mock Server，BRD-006 K1–K6）",
 ]

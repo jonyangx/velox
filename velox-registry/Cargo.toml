@@ -21,4 +21,6 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+velox-common = { workspace = true, features = ["test-support"] }
 tower.workspace = true
+reqwest.workspace = true
