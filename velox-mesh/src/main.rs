@@ -14,7 +14,11 @@ use std::time::{Duration, Instant};
 use tracing::info;
 
 use velox_mesh::{
-    api, config::Config, discovery, discovery::Discovery, serve, MeshRuntime, MeshState,
+    api,
+    config::{Config, DiscoveryMode},
+    discovery::{self, Discovery, WatchOptions},
+    protection::ProtectionManager,
+    serve, MeshRuntime, MeshState,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -49,12 +53,7 @@ async fn run() -> anyhow::Result<()> {
         .build()?;
 
     let discovery = Arc::new(Discovery::new(cfg.registry.endpoint.clone(), control_http));
-
-    // 启动首拉：失败不阻断启动（降级语义），由 poller 持续重试
-    match discovery.refresh().await {
-        Ok(n) => info!(instances = n, "initial registry snapshot loaded"),
-        Err(e) => tracing::warn!(error = %e, "initial registry snapshot failed, will retry"),
-    }
+    discovery.set_discovery_mode(cfg.registry.discovery_mode);
 
     let state = Arc::new(MeshState {
         discovery: Arc::clone(&discovery),
@@ -62,11 +61,17 @@ async fn run() -> anyhow::Result<()> {
         started_at: Instant::now(),
     });
 
-    // 插件注册表（002）：TOML `[plugins]` 声明初始集合（Config::load 已 fail-fast 校验）；
+    // 流量韧性保护管理器（005）+ 插件注册表（002）：
+    // assemble_with_protection 自动注册快照清理钩子至 discovery；
     // h3 等插件 start 失败 → Failed 带原因（进程仍启动，管理面可见，§4.9.1）
-    let rt = MeshRuntime::assemble(
+    let protection = Arc::new(ProtectionManager::new(
+        cfg.protection.clone(),
+        cfg.load_balancer.strategy,
+    ));
+    let rt = MeshRuntime::assemble_with_protection(
         Arc::clone(&state),
         &cfg.plugins,
+        protection,
         Duration::from_secs(cfg.proxy.request_timeout_secs),
         Duration::from_secs(cfg.proxy.stream_idle_timeout_secs),
     )?;
@@ -80,20 +85,47 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
+    // 启动首拉（短超时 5s 快速首拉）：失败不阻断启动（降级语义），由 watcher/poller 持续重试
+    match discovery.refresh().await {
+        Ok(n) => info!(instances = n, "initial registry snapshot loaded"),
+        Err(e) => tracing::warn!(error = %e, "initial registry snapshot failed, will retry"),
+    }
+
     // 关停广播通道：ctrl_c 后通知后台任务、入站 accept 循环与管理面 server 优雅退出
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     // drain 任务同通道收敛（§4.9.2）
     rt.plugins.attach_shutdown(shutdown_rx.clone());
 
-    // 后台任务：周期刷新服务快照（带优雅退出通道）
-    let poller = {
-        let discovery = Arc::clone(&discovery);
-        let interval = Duration::from_secs(cfg.registry.poll_secs);
-        tokio::spawn(discovery::run_poller(
-            discovery,
-            interval,
-            shutdown_rx.clone(),
-        ))
+    // 后台服务发现任务：按 discovery_mode 选择 Watch 长轮询或 Poll 周期刷新（带优雅退出通道）
+    let discovery_task = match cfg.registry.discovery_mode {
+        DiscoveryMode::Watch => {
+            // watch 专用 client：超时 = watch_timeout_secs + 10s，防止 5s 短超时误掐断长轮询
+            let watch_http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(cfg.registry.watch_timeout_secs + 10))
+                .build()?;
+            let opts = WatchOptions {
+                timeout: Duration::from_secs(cfg.registry.watch_timeout_secs),
+                backoff_base: Duration::from_millis(cfg.registry.watch_backoff_base_ms),
+                backoff_max: Duration::from_millis(cfg.registry.watch_backoff_max_ms),
+            };
+            let discovery = Arc::clone(&discovery);
+            tokio::spawn(discovery::run_watcher(
+                discovery,
+                watch_http,
+                opts,
+                shutdown_rx.clone(),
+            ))
+        }
+        DiscoveryMode::Poll => {
+            let discovery = Arc::clone(&discovery);
+            let interval = Duration::from_secs(cfg.registry.poll_secs);
+            tokio::spawn(discovery::run_poller(
+                discovery,
+                interval,
+                shutdown_rx.clone(),
+            ))
+        }
     };
 
     let admin_app = api::admin_router(Arc::clone(&rt));
@@ -116,7 +148,9 @@ async fn run() -> anyhow::Result<()> {
         inbound = %inbound_addr,
         admin = %admin_addr,
         registry = discovery.endpoint(),
+        discovery_mode = cfg.registry.discovery_mode.as_str(),
         poll_secs = cfg.registry.poll_secs,
+        lb_strategy = ?cfg.load_balancer.strategy,
         "velox-mesh started (per-host daemon)"
     );
 
@@ -147,10 +181,10 @@ async fn run() -> anyhow::Result<()> {
 
     tokio::signal::ctrl_c().await?;
     info!("shutdown signal received");
-    // 广播关停：入站循环停止 accept、存量连接排空；管理面优雅排空；poller 退出；
+    // 广播关停：入站循环停止 accept、存量连接排空；管理面优雅排空；发现任务退出；
     // drain 任务同通道收敛；等全部任务确认退出后再结束进程
     let _ = shutdown_tx.send(true);
-    let _ = poller.await;
+    let _ = discovery_task.await;
     let _ = inbound.await;
     let _ = admin.await;
     Ok(())

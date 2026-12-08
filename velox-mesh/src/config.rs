@@ -1,8 +1,9 @@
 //! 配置加载：TOML 文件（可选）+ 环境变量覆盖（`VELOX_MESH__<SECTION>__<FIELD>`）。
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use velox_common::{LogConfig, ResolvedLevel};
 
 /// `VELOX_MESH__PLUGINS__VERSIONS__<NAME>` 前缀（env 版本声明逐键覆盖，002 §4.8.2）。
@@ -16,6 +17,10 @@ pub struct Config {
     pub proxy: ProxyConfig,
     /// 协议插件配置节（FR-11，002 §4.8；全字段有默认值 = 零回归底线）
     pub plugins: PluginsConfig,
+    /// 负载均衡全局默认策略（FR-5/FR-7，005 §4.6；默认 round_robin）
+    pub load_balancer: LoadBalancerConfig,
+    /// 流量韧性保护配置节（FR-1~FR-4/FR-7，005 §4.6；默认全关闭，支持按服务覆写）
+    pub protection: ProtectionConfig,
 
     /// 日志配置（addlog）：目录/等级；`log_level` 为 load 末尾解析的生效等级
     /// 与来源（不参与 TOML 反序列化，由 resolve_level 填充）。
@@ -40,11 +45,47 @@ impl Default for ServerConfig {
     }
 }
 
+/// 服务发现模式（FR-6，005 §4.6.1；默认 `watch`，保留 `poll` 逃生门）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryMode {
+    #[default]
+    Watch,
+    Poll,
+}
+
+impl DiscoveryMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Watch => "watch",
+            Self::Poll => "poll",
+        }
+    }
+}
+
+impl FromStr for DiscoveryMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "watch" => Ok(Self::Watch),
+            "poll" => Ok(Self::Poll),
+            _ => Err(format!(
+                "registry.discovery_mode='{s}' 非法（合法值：watch, poll）"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RegistryConfig {
     pub endpoint: String,
     pub poll_secs: u64,
+    pub discovery_mode: DiscoveryMode,
+    pub watch_timeout_secs: u64,
+    pub watch_backoff_base_ms: u64,
+    pub watch_backoff_max_ms: u64,
 }
 
 impl Default for RegistryConfig {
@@ -52,8 +93,479 @@ impl Default for RegistryConfig {
         Self {
             endpoint: "http://127.0.0.1:8300".to_string(),
             poll_secs: 5,
+            discovery_mode: DiscoveryMode::Watch,
+            watch_timeout_secs: 30,
+            watch_backoff_base_ms: 500,
+            watch_backoff_max_ms: 8000,
         }
     }
+}
+
+impl RegistryConfig {
+    /// 启动期 fail-fast 校验（005 §4.6.3）。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.poll_secs < 1 {
+            return Err(format!(
+                "registry.poll_secs={} 越界（合法域 >= 1）",
+                self.poll_secs
+            ));
+        }
+        if !(1..=300).contains(&self.watch_timeout_secs) {
+            return Err(format!(
+                "registry.watch_timeout_secs={} 越界（合法域 1..=300）",
+                self.watch_timeout_secs
+            ));
+        }
+        if self.watch_backoff_base_ms < 50 {
+            return Err(format!(
+                "registry.watch_backoff_base_ms={} 越界（合法域 >= 50）",
+                self.watch_backoff_base_ms
+            ));
+        }
+        if self.watch_backoff_max_ms < self.watch_backoff_base_ms {
+            return Err(format!(
+                "registry.watch_backoff_max_ms={} 小于 registry.watch_backoff_base_ms={}",
+                self.watch_backoff_max_ms, self.watch_backoff_base_ms
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 负载均衡策略（FR-5，005 §4.6.1；默认 `round_robin`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadBalancerStrategy {
+    #[default]
+    RoundRobin,
+    LeastConnections,
+    WeightedRoundRobin,
+}
+
+impl FromStr for LoadBalancerStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "round_robin" => Ok(Self::RoundRobin),
+            "least_connections" => Ok(Self::LeastConnections),
+            "weighted_round_robin" => Ok(Self::WeightedRoundRobin),
+            _ => Err(format!(
+                "load_balancer.strategy='{s}' 非法（合法值：round_robin, least_connections, weighted_round_robin）"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LoadBalancerConfig {
+    pub strategy: LoadBalancerStrategy,
+}
+
+/// 服务级限流配置（FR-1，005 §4.6；默认关闭）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    pub enabled: bool,
+    pub qps: u32,
+    pub burst: u32,
+    pub max_concurrent: usize,
+}
+
+/// 服务级熔断器配置（FR-2，005 §4.6；默认关闭）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CircuitBreakerConfig {
+    pub enabled: bool,
+    pub window_secs: u64,
+    pub min_requests: u64,
+    pub failure_rate_threshold: f64,
+    pub open_duration_secs: u64,
+    pub half_open_max_probes: u32,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            window_secs: 30,
+            min_requests: 20,
+            failure_rate_threshold: 0.5,
+            open_duration_secs: 30,
+            half_open_max_probes: 3,
+        }
+    }
+}
+
+/// 实例级异常摘除配置（FR-3，005 §4.6；默认关闭）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct OutlierDetectionConfig {
+    pub enabled: bool,
+    pub consecutive_failures: u32,
+    pub base_ejection_secs: u64,
+    pub max_ejection_secs: u64,
+    pub max_ejection_percent: u8,
+}
+
+impl Default for OutlierDetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            consecutive_failures: 5,
+            base_ejection_secs: 30,
+            max_ejection_secs: 300,
+            max_ejection_percent: 50,
+        }
+    }
+}
+
+/// 安全重试与重试预算配置（FR-4，005 §4.6；默认关闭）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RetryConfig {
+    pub enabled: bool,
+    pub max_retries: u32,
+    pub retryable_methods: Vec<String>,
+    pub retryable_statuses: Vec<u16>,
+    pub budget_ratio: f64,
+    pub budget_min_concurrency: u32,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_retries: 1,
+            retryable_methods: vec!["GET".to_string(), "HEAD".to_string(), "OPTIONS".to_string()],
+            retryable_statuses: vec![502, 503, 504],
+            budget_ratio: 0.2,
+            budget_min_concurrency: 10,
+        }
+    }
+}
+
+/// 单服务完整保护配置（全局默认节 `[protection.default]`）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ServiceProtectionConfig {
+    pub rate_limit: RateLimitConfig,
+    pub circuit_breaker: CircuitBreakerConfig,
+    pub outlier_detection: OutlierDetectionConfig,
+    pub retry: RetryConfig,
+}
+
+/// 按服务限流覆写节（显式字段覆写 `default`，缺省继承）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RateLimitOverride {
+    pub enabled: Option<bool>,
+    pub qps: Option<u32>,
+    pub burst: Option<u32>,
+    pub max_concurrent: Option<usize>,
+}
+
+/// 按服务熔断器覆写节。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CircuitBreakerOverride {
+    pub enabled: Option<bool>,
+    pub window_secs: Option<u64>,
+    pub min_requests: Option<u64>,
+    pub failure_rate_threshold: Option<f64>,
+    pub open_duration_secs: Option<u64>,
+    pub half_open_max_probes: Option<u32>,
+}
+
+/// 按服务异常摘除覆写节。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OutlierDetectionOverride {
+    pub enabled: Option<bool>,
+    pub consecutive_failures: Option<u32>,
+    pub base_ejection_secs: Option<u64>,
+    pub max_ejection_secs: Option<u64>,
+    pub max_ejection_percent: Option<u8>,
+}
+
+/// 按服务重试覆写节。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RetryOverride {
+    pub enabled: Option<bool>,
+    pub max_retries: Option<u32>,
+    pub retryable_methods: Option<Vec<String>>,
+    pub retryable_statuses: Option<Vec<u16>>,
+    pub budget_ratio: Option<f64>,
+    pub budget_min_concurrency: Option<u32>,
+}
+
+/// `[protection.services.<service>]` 单服务覆写配置。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ServiceProtectionOverride {
+    pub load_balancer_strategy: Option<LoadBalancerStrategy>,
+    pub rate_limit: Option<RateLimitOverride>,
+    pub circuit_breaker: Option<CircuitBreakerOverride>,
+    pub outlier_detection: Option<OutlierDetectionOverride>,
+    pub retry: Option<RetryOverride>,
+}
+
+/// 合并「服务覆写 > 全局默认」后生效的单服务保护策略。
+#[derive(Debug, Clone)]
+pub struct EffectiveServiceProtection {
+    pub lb_strategy: LoadBalancerStrategy,
+    pub rate_limit: RateLimitConfig,
+    pub circuit_breaker: CircuitBreakerConfig,
+    pub outlier_detection: OutlierDetectionConfig,
+    pub retry: RetryConfig,
+}
+
+/// 顶层流量韧性保护配置节（`[protection]`，005 §4.6.1）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ProtectionConfig {
+    pub default: ServiceProtectionConfig,
+    pub services: BTreeMap<String, ServiceProtectionOverride>,
+}
+
+impl ProtectionConfig {
+    /// 解析指定服务的生效配置：显式字段覆写 `default`，缺省继承 `default`；
+    /// `retryable_methods` 统一大写规范化，与 `axum::http::Method` 匹配口径一致。
+    pub fn resolve_for(
+        &self,
+        service: &str,
+        lb_default: LoadBalancerStrategy,
+    ) -> EffectiveServiceProtection {
+        let mut lb_strategy = lb_default;
+        let mut rate_limit = self.default.rate_limit.clone();
+        let mut circuit_breaker = self.default.circuit_breaker.clone();
+        let mut outlier_detection = self.default.outlier_detection.clone();
+        let mut retry = self.default.retry.clone();
+
+        if let Some(ov) = self.services.get(service) {
+            if let Some(s) = ov.load_balancer_strategy {
+                lb_strategy = s;
+            }
+            if let Some(r) = &ov.rate_limit {
+                if let Some(v) = r.enabled {
+                    rate_limit.enabled = v;
+                }
+                if let Some(v) = r.qps {
+                    rate_limit.qps = v;
+                }
+                if let Some(v) = r.burst {
+                    rate_limit.burst = v;
+                }
+                if let Some(v) = r.max_concurrent {
+                    rate_limit.max_concurrent = v;
+                }
+            }
+            if let Some(cb) = &ov.circuit_breaker {
+                if let Some(v) = cb.enabled {
+                    circuit_breaker.enabled = v;
+                }
+                if let Some(v) = cb.window_secs {
+                    circuit_breaker.window_secs = v;
+                }
+                if let Some(v) = cb.min_requests {
+                    circuit_breaker.min_requests = v;
+                }
+                if let Some(v) = cb.failure_rate_threshold {
+                    circuit_breaker.failure_rate_threshold = v;
+                }
+                if let Some(v) = cb.open_duration_secs {
+                    circuit_breaker.open_duration_secs = v;
+                }
+                if let Some(v) = cb.half_open_max_probes {
+                    circuit_breaker.half_open_max_probes = v;
+                }
+            }
+            if let Some(od) = &ov.outlier_detection {
+                if let Some(v) = od.enabled {
+                    outlier_detection.enabled = v;
+                }
+                if let Some(v) = od.consecutive_failures {
+                    outlier_detection.consecutive_failures = v;
+                }
+                if let Some(v) = od.base_ejection_secs {
+                    outlier_detection.base_ejection_secs = v;
+                }
+                if let Some(v) = od.max_ejection_secs {
+                    outlier_detection.max_ejection_secs = v;
+                }
+                if let Some(v) = od.max_ejection_percent {
+                    outlier_detection.max_ejection_percent = v;
+                }
+            }
+            if let Some(rt) = &ov.retry {
+                if let Some(v) = rt.enabled {
+                    retry.enabled = v;
+                }
+                if let Some(v) = rt.max_retries {
+                    retry.max_retries = v;
+                }
+                if let Some(v) = &rt.retryable_methods {
+                    retry.retryable_methods = v.clone();
+                }
+                if let Some(v) = &rt.retryable_statuses {
+                    retry.retryable_statuses = v.clone();
+                }
+                if let Some(v) = rt.budget_ratio {
+                    retry.budget_ratio = v;
+                }
+                if let Some(v) = rt.budget_min_concurrency {
+                    retry.budget_min_concurrency = v;
+                }
+            }
+        }
+
+        retry.retryable_methods = retry
+            .retryable_methods
+            .into_iter()
+            .map(|m| m.to_ascii_uppercase())
+            .collect();
+
+        EffectiveServiceProtection {
+            lb_strategy,
+            rate_limit,
+            circuit_breaker,
+            outlier_detection,
+            retry,
+        }
+    }
+
+    /// 启动期 fail-fast 校验（005 §4.6.3）：校验 `default` 与每个服务覆写合并后的生效配置。
+    pub fn validate(&self) -> Result<(), String> {
+        validate_service_protection(
+            "protection.default",
+            &self.default.rate_limit,
+            &self.default.circuit_breaker,
+            &self.default.outlier_detection,
+            &self.default.retry,
+        )?;
+        for service in self.services.keys() {
+            let eff = self.resolve_for(service, LoadBalancerStrategy::default());
+            let prefix = format!("protection.services.{service}");
+            validate_service_protection(
+                &prefix,
+                &eff.rate_limit,
+                &eff.circuit_breaker,
+                &eff.outlier_detection,
+                &eff.retry,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_service_protection(
+    prefix: &str,
+    rl: &RateLimitConfig,
+    cb: &CircuitBreakerConfig,
+    od: &OutlierDetectionConfig,
+    rt: &RetryConfig,
+) -> Result<(), String> {
+    // rate_limit（仅 enabled=true 时要求至少配置 qps 或 max_concurrent）
+    if rl.enabled && rl.qps == 0 && rl.max_concurrent == 0 {
+        return Err(format!(
+            "{prefix}.rate_limit.enabled=true 时须满足 qps > 0 或 max_concurrent > 0（实际 qps={}, max_concurrent={}）",
+            rl.qps, rl.max_concurrent
+        ));
+    }
+
+    // circuit_breaker
+    if !(1..=300).contains(&cb.window_secs) {
+        return Err(format!(
+            "{prefix}.circuit_breaker.window_secs={} 越界（合法域 1..=300）",
+            cb.window_secs
+        ));
+    }
+    if cb.min_requests < 1 {
+        return Err(format!(
+            "{prefix}.circuit_breaker.min_requests={} 越界（合法域 >= 1）",
+            cb.min_requests
+        ));
+    }
+    if !cb.failure_rate_threshold.is_finite()
+        || cb.failure_rate_threshold <= 0.0
+        || cb.failure_rate_threshold > 1.0
+    {
+        return Err(format!(
+            "{prefix}.circuit_breaker.failure_rate_threshold={} 越界（合法域 (0.0, 1.0]）",
+            cb.failure_rate_threshold
+        ));
+    }
+    if cb.open_duration_secs < 1 {
+        return Err(format!(
+            "{prefix}.circuit_breaker.open_duration_secs={} 越界（合法域 >= 1）",
+            cb.open_duration_secs
+        ));
+    }
+    if cb.half_open_max_probes < 1 {
+        return Err(format!(
+            "{prefix}.circuit_breaker.half_open_max_probes={} 越界（合法域 >= 1）",
+            cb.half_open_max_probes
+        ));
+    }
+
+    // outlier_detection
+    if od.consecutive_failures < 1 {
+        return Err(format!(
+            "{prefix}.outlier_detection.consecutive_failures={} 越界（合法域 >= 1）",
+            od.consecutive_failures
+        ));
+    }
+    if od.base_ejection_secs < 1 {
+        return Err(format!(
+            "{prefix}.outlier_detection.base_ejection_secs={} 越界（合法域 >= 1）",
+            od.base_ejection_secs
+        ));
+    }
+    if od.max_ejection_secs < od.base_ejection_secs {
+        return Err(format!(
+            "{prefix}.outlier_detection.max_ejection_secs={} 小于 base_ejection_secs={}",
+            od.max_ejection_secs, od.base_ejection_secs
+        ));
+    }
+    if od.max_ejection_percent > 100 {
+        return Err(format!(
+            "{prefix}.outlier_detection.max_ejection_percent={} 越界（合法域 0..=100）",
+            od.max_ejection_percent
+        ));
+    }
+
+    // retry
+    if rt.max_retries > 5 {
+        return Err(format!(
+            "{prefix}.retry.max_retries={} 越界（合法域 0..=5）",
+            rt.max_retries
+        ));
+    }
+    for method in &rt.retryable_methods {
+        let upper = method.to_ascii_uppercase();
+        if upper.is_empty() || axum::http::Method::from_bytes(upper.as_bytes()).is_err() {
+            return Err(format!(
+                "{prefix}.retry.retryable_methods 包含非法 HTTP Method '{method}'"
+            ));
+        }
+    }
+    for &code in &rt.retryable_statuses {
+        if !(500..=599).contains(&code) {
+            return Err(format!(
+                "{prefix}.retry.retryable_statuses 包含越界状态码 {code}（合法域 500..=599）"
+            ));
+        }
+    }
+    if !rt.budget_ratio.is_finite() || rt.budget_ratio <= 0.0 || rt.budget_ratio > 1.0 {
+        return Err(format!(
+            "{prefix}.retry.budget_ratio={} 越界（合法域 (0.0, 1.0]）",
+            rt.budget_ratio
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -296,12 +808,22 @@ impl Config {
             cfg.plugins.versions.insert(name, value);
         }
 
+        // 005 watch / 负载均衡 / 流量韧性保护默认节 env 覆盖（§4.6.2）
+        cfg.apply_resilience_env_overrides(env_override)?;
+
         // 插件节校验 fail-fast（§4.8.3 五条；开发规范 4：启动期带信息快速失败）
         if let Err(msg) = cfg.plugins.validate() {
             return Err(anyhow::anyhow!("插件配置非法：{msg}"));
         }
         if let Err(msg) = cfg.proxy.validate() {
             return Err(anyhow::anyhow!("proxy 配置非法：{msg}"));
+        }
+        // 005 registry watch 与保护配置校验 fail-fast（§4.6.3）
+        if let Err(msg) = cfg.registry.validate() {
+            return Err(anyhow::anyhow!("registry 配置非法：{msg}"));
+        }
+        if let Err(msg) = cfg.protection.validate() {
+            return Err(anyhow::anyhow!("protection 配置非法：{msg}"));
         }
 
         // 日志目录 env 覆盖（沿用非空 env_override 惯例）；level 不经该 helper，
@@ -315,10 +837,175 @@ impl Config {
 
         Ok(cfg)
     }
+
+    /// 将 005 新增的 registry watch / load_balancer / protection.default 环境变量覆盖应用到配置。
+    /// 抽取 `get_env` 注入点以便单测无副作用验证，不修改进程全局 env。
+    pub(crate) fn apply_resilience_env_overrides<F>(&mut self, mut get_env: F) -> anyhow::Result<()>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        if let Some(v) = get_env("VELOX_MESH__REGISTRY__DISCOVERY_MODE") {
+            self.registry.discovery_mode = v
+                .parse()
+                .map_err(|e| anyhow::anyhow!("非法 REGISTRY__DISCOVERY_MODE：{e}"))?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__REGISTRY__WATCH_TIMEOUT_SECS") {
+            self.registry.watch_timeout_secs = parse_env("REGISTRY__WATCH_TIMEOUT_SECS", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__REGISTRY__WATCH_BACKOFF_BASE_MS") {
+            self.registry.watch_backoff_base_ms = parse_env("REGISTRY__WATCH_BACKOFF_BASE_MS", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__REGISTRY__WATCH_BACKOFF_MAX_MS") {
+            self.registry.watch_backoff_max_ms = parse_env("REGISTRY__WATCH_BACKOFF_MAX_MS", &v)?;
+        }
+
+        if let Some(v) = get_env("VELOX_MESH__LOAD_BALANCER__STRATEGY") {
+            self.load_balancer.strategy = v
+                .parse()
+                .map_err(|e| anyhow::anyhow!("非法 LOAD_BALANCER__STRATEGY：{e}"))?;
+        }
+
+        // protection.default.rate_limit
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__ENABLED") {
+            self.protection.default.rate_limit.enabled =
+                parse_env_bool("PROTECTION__DEFAULT__RATE_LIMIT__ENABLED", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__QPS") {
+            self.protection.default.rate_limit.qps =
+                parse_env("PROTECTION__DEFAULT__RATE_LIMIT__QPS", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__BURST") {
+            self.protection.default.rate_limit.burst =
+                parse_env("PROTECTION__DEFAULT__RATE_LIMIT__BURST", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__MAX_CONCURRENT") {
+            self.protection.default.rate_limit.max_concurrent =
+                parse_env("PROTECTION__DEFAULT__RATE_LIMIT__MAX_CONCURRENT", &v)?;
+        }
+
+        // protection.default.circuit_breaker
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__ENABLED") {
+            self.protection.default.circuit_breaker.enabled =
+                parse_env_bool("PROTECTION__DEFAULT__CIRCUIT_BREAKER__ENABLED", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__WINDOW_SECS") {
+            self.protection.default.circuit_breaker.window_secs =
+                parse_env("PROTECTION__DEFAULT__CIRCUIT_BREAKER__WINDOW_SECS", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__MIN_REQUESTS") {
+            self.protection.default.circuit_breaker.min_requests =
+                parse_env("PROTECTION__DEFAULT__CIRCUIT_BREAKER__MIN_REQUESTS", &v)?;
+        }
+        if let Some(v) =
+            get_env("VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__FAILURE_RATE_THRESHOLD")
+        {
+            self.protection
+                .default
+                .circuit_breaker
+                .failure_rate_threshold = parse_env(
+                "PROTECTION__DEFAULT__CIRCUIT_BREAKER__FAILURE_RATE_THRESHOLD",
+                &v,
+            )?;
+        }
+        if let Some(v) =
+            get_env("VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__OPEN_DURATION_SECS")
+        {
+            self.protection.default.circuit_breaker.open_duration_secs = parse_env(
+                "PROTECTION__DEFAULT__CIRCUIT_BREAKER__OPEN_DURATION_SECS",
+                &v,
+            )?;
+        }
+        if let Some(v) =
+            get_env("VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__HALF_OPEN_MAX_PROBES")
+        {
+            self.protection.default.circuit_breaker.half_open_max_probes = parse_env(
+                "PROTECTION__DEFAULT__CIRCUIT_BREAKER__HALF_OPEN_MAX_PROBES",
+                &v,
+            )?;
+        }
+
+        // protection.default.outlier_detection
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__ENABLED") {
+            self.protection.default.outlier_detection.enabled =
+                parse_env_bool("PROTECTION__DEFAULT__OUTLIER_DETECTION__ENABLED", &v)?;
+        }
+        if let Some(v) =
+            get_env("VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__CONSECUTIVE_FAILURES")
+        {
+            self.protection
+                .default
+                .outlier_detection
+                .consecutive_failures = parse_env(
+                "PROTECTION__DEFAULT__OUTLIER_DETECTION__CONSECUTIVE_FAILURES",
+                &v,
+            )?;
+        }
+        if let Some(v) =
+            get_env("VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__BASE_EJECTION_SECS")
+        {
+            self.protection.default.outlier_detection.base_ejection_secs = parse_env(
+                "PROTECTION__DEFAULT__OUTLIER_DETECTION__BASE_EJECTION_SECS",
+                &v,
+            )?;
+        }
+        if let Some(v) =
+            get_env("VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__MAX_EJECTION_SECS")
+        {
+            self.protection.default.outlier_detection.max_ejection_secs = parse_env(
+                "PROTECTION__DEFAULT__OUTLIER_DETECTION__MAX_EJECTION_SECS",
+                &v,
+            )?;
+        }
+        if let Some(v) =
+            get_env("VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__MAX_EJECTION_PERCENT")
+        {
+            self.protection
+                .default
+                .outlier_detection
+                .max_ejection_percent = parse_env(
+                "PROTECTION__DEFAULT__OUTLIER_DETECTION__MAX_EJECTION_PERCENT",
+                &v,
+            )?;
+        }
+
+        // protection.default.retry
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RETRY__ENABLED") {
+            self.protection.default.retry.enabled =
+                parse_env_bool("PROTECTION__DEFAULT__RETRY__ENABLED", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RETRY__MAX_RETRIES") {
+            self.protection.default.retry.max_retries =
+                parse_env("PROTECTION__DEFAULT__RETRY__MAX_RETRIES", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RETRY__BUDGET_RATIO") {
+            self.protection.default.retry.budget_ratio =
+                parse_env("PROTECTION__DEFAULT__RETRY__BUDGET_RATIO", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RETRY__BUDGET_MIN_CONCURRENCY") {
+            self.protection.default.retry.budget_min_concurrency =
+                parse_env("PROTECTION__DEFAULT__RETRY__BUDGET_MIN_CONCURRENCY", &v)?;
+        }
+
+        Ok(())
+    }
 }
 
 fn env_override(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn parse_env<T: FromStr>(key: &str, raw: &str) -> anyhow::Result<T> {
+    raw.trim()
+        .parse::<T>()
+        .map_err(|_| anyhow::anyhow!("非法 {key}：'{raw}'"))
+}
+
+fn parse_env_bool(key: &str, raw: &str) -> anyhow::Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(anyhow::anyhow!("非法 {key}：'{raw}'（期望 true/false）")),
+    }
 }
 
 #[cfg(test)]
@@ -500,5 +1187,535 @@ mod tests {
         // 校验与启用集合解耦（02 §4.8.3.1）：未启用插件的声明同样校验
         let err = load_from("[plugins.versions]\nh3 = \"WRONG\"").unwrap_err();
         assert!(err.contains("插件 'h3'"), "{err}");
+    }
+
+    // —— 005 TC-7.1：零配置默认值向后兼容 ——
+
+    #[test]
+    fn resilience_and_watch_defaults_anchor() {
+        let cfg = Config::load(None).unwrap();
+        assert_eq!(cfg.registry.endpoint, "http://127.0.0.1:8300");
+        assert_eq!(cfg.registry.poll_secs, 5);
+        assert_eq!(cfg.registry.discovery_mode, DiscoveryMode::Watch);
+        assert_eq!(cfg.registry.discovery_mode.as_str(), "watch");
+        assert_eq!(DiscoveryMode::Poll.as_str(), "poll");
+        assert_eq!(cfg.registry.watch_timeout_secs, 30);
+        assert_eq!(cfg.registry.watch_backoff_base_ms, 500);
+        assert_eq!(cfg.registry.watch_backoff_max_ms, 8000);
+
+        assert_eq!(cfg.load_balancer.strategy, LoadBalancerStrategy::RoundRobin);
+
+        let d = &cfg.protection.default;
+        assert!(!d.rate_limit.enabled);
+        assert_eq!(d.rate_limit.qps, 0);
+        assert_eq!(d.rate_limit.burst, 0);
+        assert_eq!(d.rate_limit.max_concurrent, 0);
+
+        assert!(!d.circuit_breaker.enabled);
+        assert_eq!(d.circuit_breaker.window_secs, 30);
+        assert_eq!(d.circuit_breaker.min_requests, 20);
+        assert!((d.circuit_breaker.failure_rate_threshold - 0.5).abs() < f64::EPSILON);
+        assert_eq!(d.circuit_breaker.open_duration_secs, 30);
+        assert_eq!(d.circuit_breaker.half_open_max_probes, 3);
+
+        assert!(!d.outlier_detection.enabled);
+        assert_eq!(d.outlier_detection.consecutive_failures, 5);
+        assert_eq!(d.outlier_detection.base_ejection_secs, 30);
+        assert_eq!(d.outlier_detection.max_ejection_secs, 300);
+        assert_eq!(d.outlier_detection.max_ejection_percent, 50);
+
+        assert!(!d.retry.enabled);
+        assert_eq!(d.retry.max_retries, 1);
+        assert_eq!(
+            d.retry.retryable_methods,
+            vec!["GET".to_string(), "HEAD".to_string(), "OPTIONS".to_string()]
+        );
+        assert_eq!(d.retry.retryable_statuses, vec![502, 503, 504]);
+        assert!((d.retry.budget_ratio - 0.2).abs() < f64::EPSILON);
+        assert_eq!(d.retry.budget_min_concurrency, 10);
+        assert!(cfg.protection.services.is_empty());
+    }
+
+    // —— 005 TC-7.2：按服务覆写继承合并与 ENV 覆盖 ——
+
+    #[test]
+    fn service_protection_override_merges_with_default() {
+        let toml = r#"
+[load_balancer]
+strategy = "weighted_round_robin"
+
+[protection.default.rate_limit]
+enabled = true
+qps = 100
+burst = 120
+max_concurrent = 40
+
+[protection.default.circuit_breaker]
+enabled = true
+window_secs = 20
+min_requests = 15
+failure_rate_threshold = 0.4
+open_duration_secs = 25
+half_open_max_probes = 2
+
+[protection.default.outlier_detection]
+enabled = true
+consecutive_failures = 4
+base_ejection_secs = 15
+max_ejection_secs = 120
+max_ejection_percent = 40
+
+[protection.default.retry]
+enabled = true
+max_retries = 2
+retryable_methods = ["get", "HEAD"]
+retryable_statuses = [502, 503]
+budget_ratio = 0.25
+budget_min_concurrency = 8
+
+[protection.services.svc-a]
+load_balancer_strategy = "least_connections"
+
+[protection.services.svc-a.rate_limit]
+qps = 50
+
+[protection.services.svc-a.circuit_breaker]
+enabled = false
+open_duration_secs = 60
+
+[protection.services.svc-a.outlier_detection]
+consecutive_failures = 2
+
+[protection.services.svc-a.retry]
+max_retries = 3
+retryable_methods = ["get", "options"]
+"#;
+        let cfg = load_from(toml).unwrap();
+
+        // svc-a 仅覆写显式字段，未写字段继承 default
+        let eff_a = cfg
+            .protection
+            .resolve_for("svc-a", cfg.load_balancer.strategy);
+        assert_eq!(eff_a.lb_strategy, LoadBalancerStrategy::LeastConnections);
+        assert!(eff_a.rate_limit.enabled);
+        assert_eq!(eff_a.rate_limit.qps, 50);
+        assert_eq!(eff_a.rate_limit.burst, 120);
+        assert_eq!(eff_a.rate_limit.max_concurrent, 40);
+
+        assert!(!eff_a.circuit_breaker.enabled);
+        assert_eq!(eff_a.circuit_breaker.window_secs, 20);
+        assert_eq!(eff_a.circuit_breaker.min_requests, 15);
+        assert_eq!(eff_a.circuit_breaker.open_duration_secs, 60);
+        assert_eq!(eff_a.circuit_breaker.half_open_max_probes, 2);
+
+        assert!(eff_a.outlier_detection.enabled);
+        assert_eq!(eff_a.outlier_detection.consecutive_failures, 2);
+        assert_eq!(eff_a.outlier_detection.base_ejection_secs, 15);
+        assert_eq!(eff_a.outlier_detection.max_ejection_secs, 120);
+        assert_eq!(eff_a.outlier_detection.max_ejection_percent, 40);
+
+        assert!(eff_a.retry.enabled);
+        assert_eq!(eff_a.retry.max_retries, 3);
+        assert_eq!(
+            eff_a.retry.retryable_methods,
+            vec!["GET".to_string(), "OPTIONS".to_string()]
+        );
+        assert_eq!(eff_a.retry.retryable_statuses, vec![502, 503]);
+        assert!((eff_a.retry.budget_ratio - 0.25).abs() < f64::EPSILON);
+        assert_eq!(eff_a.retry.budget_min_concurrency, 8);
+
+        // 其他服务沿用全局 default 与全局 LB 策略
+        let eff_b = cfg
+            .protection
+            .resolve_for("svc-b", cfg.load_balancer.strategy);
+        assert_eq!(eff_b.lb_strategy, LoadBalancerStrategy::WeightedRoundRobin);
+        assert_eq!(eff_b.rate_limit.qps, 100);
+        assert!(eff_b.circuit_breaker.enabled);
+        assert_eq!(eff_b.outlier_detection.consecutive_failures, 4);
+        assert_eq!(eff_b.retry.max_retries, 2);
+        assert_eq!(
+            eff_b.retry.retryable_methods,
+            vec!["GET".to_string(), "HEAD".to_string()]
+        );
+    }
+
+    #[test]
+    fn resilience_env_overrides_take_precedence_over_toml() {
+        let mut cfg = load_from(
+            r#"
+[registry]
+discovery_mode = "watch"
+watch_timeout_secs = 20
+
+[load_balancer]
+strategy = "round_robin"
+
+[protection.default.rate_limit]
+enabled = false
+qps = 10
+"#,
+        )
+        .unwrap();
+
+        let env: BTreeMap<&str, &str> = BTreeMap::from([
+            ("VELOX_MESH__REGISTRY__DISCOVERY_MODE", "POLL"),
+            ("VELOX_MESH__REGISTRY__WATCH_TIMEOUT_SECS", "45"),
+            ("VELOX_MESH__REGISTRY__WATCH_BACKOFF_BASE_MS", "100"),
+            ("VELOX_MESH__REGISTRY__WATCH_BACKOFF_MAX_MS", "2000"),
+            ("VELOX_MESH__LOAD_BALANCER__STRATEGY", "least_connections"),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__ENABLED",
+                "true",
+            ),
+            ("VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__QPS", "200"),
+            ("VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__BURST", "250"),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__MAX_CONCURRENT",
+                "64",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__ENABLED",
+                "true",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__WINDOW_SECS",
+                "60",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__MIN_REQUESTS",
+                "12",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__FAILURE_RATE_THRESHOLD",
+                "0.75",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__OPEN_DURATION_SECS",
+                "45",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__HALF_OPEN_MAX_PROBES",
+                "5",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__ENABLED",
+                "true",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__CONSECUTIVE_FAILURES",
+                "3",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__BASE_EJECTION_SECS",
+                "20",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__MAX_EJECTION_SECS",
+                "180",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__OUTLIER_DETECTION__MAX_EJECTION_PERCENT",
+                "60",
+            ),
+            ("VELOX_MESH__PROTECTION__DEFAULT__RETRY__ENABLED", "true"),
+            ("VELOX_MESH__PROTECTION__DEFAULT__RETRY__MAX_RETRIES", "3"),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__RETRY__BUDGET_RATIO",
+                "0.3",
+            ),
+            (
+                "VELOX_MESH__PROTECTION__DEFAULT__RETRY__BUDGET_MIN_CONCURRENCY",
+                "15",
+            ),
+        ]);
+
+        cfg.apply_resilience_env_overrides(|k| env.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        cfg.registry.validate().unwrap();
+        cfg.protection.validate().unwrap();
+
+        assert_eq!(cfg.registry.discovery_mode, DiscoveryMode::Poll);
+        assert_eq!(cfg.registry.watch_timeout_secs, 45);
+        assert_eq!(cfg.registry.watch_backoff_base_ms, 100);
+        assert_eq!(cfg.registry.watch_backoff_max_ms, 2000);
+        assert_eq!(
+            cfg.load_balancer.strategy,
+            LoadBalancerStrategy::LeastConnections
+        );
+
+        let d = &cfg.protection.default;
+        assert!(d.rate_limit.enabled);
+        assert_eq!(d.rate_limit.qps, 200);
+        assert_eq!(d.rate_limit.burst, 250);
+        assert_eq!(d.rate_limit.max_concurrent, 64);
+
+        assert!(d.circuit_breaker.enabled);
+        assert_eq!(d.circuit_breaker.window_secs, 60);
+        assert_eq!(d.circuit_breaker.min_requests, 12);
+        assert!((d.circuit_breaker.failure_rate_threshold - 0.75).abs() < f64::EPSILON);
+        assert_eq!(d.circuit_breaker.open_duration_secs, 45);
+        assert_eq!(d.circuit_breaker.half_open_max_probes, 5);
+
+        assert!(d.outlier_detection.enabled);
+        assert_eq!(d.outlier_detection.consecutive_failures, 3);
+        assert_eq!(d.outlier_detection.base_ejection_secs, 20);
+        assert_eq!(d.outlier_detection.max_ejection_secs, 180);
+        assert_eq!(d.outlier_detection.max_ejection_percent, 60);
+
+        assert!(d.retry.enabled);
+        assert_eq!(d.retry.max_retries, 3);
+        assert!((d.retry.budget_ratio - 0.3).abs() < f64::EPSILON);
+        assert_eq!(d.retry.budget_min_concurrency, 15);
+    }
+
+    #[test]
+    fn enum_from_str_parsing_and_rejection() {
+        assert_eq!(
+            "watch".parse::<DiscoveryMode>().unwrap(),
+            DiscoveryMode::Watch
+        );
+        assert_eq!(
+            "WATCH".parse::<DiscoveryMode>().unwrap(),
+            DiscoveryMode::Watch
+        );
+        assert_eq!(
+            "Poll".parse::<DiscoveryMode>().unwrap(),
+            DiscoveryMode::Poll
+        );
+        let err = "grpc".parse::<DiscoveryMode>().unwrap_err();
+        assert!(
+            err.contains("discovery_mode") && err.contains("grpc"),
+            "{err}"
+        );
+
+        assert_eq!(
+            "round_robin".parse::<LoadBalancerStrategy>().unwrap(),
+            LoadBalancerStrategy::RoundRobin
+        );
+        assert_eq!(
+            "least_connections".parse::<LoadBalancerStrategy>().unwrap(),
+            LoadBalancerStrategy::LeastConnections
+        );
+        assert_eq!(
+            "weighted_round_robin"
+                .parse::<LoadBalancerStrategy>()
+                .unwrap(),
+            LoadBalancerStrategy::WeightedRoundRobin
+        );
+        let err = "random".parse::<LoadBalancerStrategy>().unwrap_err();
+        assert!(err.contains("strategy") && err.contains("random"), "{err}");
+    }
+
+    // —— 005 TC-7.3：所有非法边界启动期 fail-fast ——
+
+    #[test]
+    fn registry_validation_fails_fast_on_out_of_range() {
+        let err = load_from("[registry]\npoll_secs = 0").unwrap_err();
+        assert!(err.contains("poll_secs=0"), "{err}");
+
+        let err = load_from("[registry]\nwatch_timeout_secs = 0").unwrap_err();
+        assert!(err.contains("watch_timeout_secs=0"), "{err}");
+        let err = load_from("[registry]\nwatch_timeout_secs = 301").unwrap_err();
+        assert!(err.contains("watch_timeout_secs=301"), "{err}");
+        assert!(load_from("[registry]\nwatch_timeout_secs = 1").is_ok());
+        assert!(load_from("[registry]\nwatch_timeout_secs = 300").is_ok());
+
+        let err = load_from("[registry]\nwatch_backoff_base_ms = 49").unwrap_err();
+        assert!(err.contains("watch_backoff_base_ms=49"), "{err}");
+        assert!(load_from("[registry]\nwatch_backoff_base_ms = 50").is_ok());
+
+        let err = load_from("[registry]\nwatch_backoff_base_ms = 500\nwatch_backoff_max_ms = 499")
+            .unwrap_err();
+        assert!(
+            err.contains("watch_backoff_max_ms=499") && err.contains("watch_backoff_base_ms=500"),
+            "{err}"
+        );
+
+        assert!(load_from("[registry]\ndiscovery_mode = \"push\"").is_err());
+        assert!(load_from("[load_balancer]\nstrategy = \"random\"").is_err());
+    }
+
+    #[test]
+    fn protection_rate_limit_validation_fails_fast() {
+        let err = load_from(
+            "[protection.default.rate_limit]\nenabled = true\nqps = 0\nmax_concurrent = 0",
+        )
+        .unwrap_err();
+        assert!(err.contains("rate_limit"), "{err}");
+
+        // 服务覆写单独开启 enabled=true 但默认 qps/max_concurrent 均为 0 也须拦截
+        let err = load_from("[protection.services.pay.rate_limit]\nenabled = true").unwrap_err();
+        assert!(
+            err.contains("protection.services.pay") && err.contains("rate_limit"),
+            "{err}"
+        );
+
+        assert!(load_from("[protection.default.rate_limit]\nenabled = true\nqps = 10").is_ok());
+        assert!(
+            load_from("[protection.default.rate_limit]\nenabled = true\nmax_concurrent = 5")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn protection_circuit_breaker_validation_fails_fast() {
+        let err = load_from("[protection.default.circuit_breaker]\nwindow_secs = 0").unwrap_err();
+        assert!(err.contains("window_secs=0"), "{err}");
+        let err = load_from("[protection.default.circuit_breaker]\nwindow_secs = 301").unwrap_err();
+        assert!(err.contains("window_secs=301"), "{err}");
+        assert!(load_from("[protection.default.circuit_breaker]\nwindow_secs = 1").is_ok());
+        assert!(load_from("[protection.default.circuit_breaker]\nwindow_secs = 300").is_ok());
+
+        let err = load_from("[protection.default.circuit_breaker]\nmin_requests = 0").unwrap_err();
+        assert!(err.contains("min_requests=0"), "{err}");
+
+        let err = load_from("[protection.default.circuit_breaker]\nfailure_rate_threshold = 0.0")
+            .unwrap_err();
+        assert!(err.contains("failure_rate_threshold=0"), "{err}");
+        let err = load_from("[protection.default.circuit_breaker]\nfailure_rate_threshold = 1.5")
+            .unwrap_err();
+        assert!(err.contains("failure_rate_threshold=1.5"), "{err}");
+        assert!(
+            load_from("[protection.default.circuit_breaker]\nfailure_rate_threshold = 1.0").is_ok()
+        );
+
+        let err =
+            load_from("[protection.default.circuit_breaker]\nopen_duration_secs = 0").unwrap_err();
+        assert!(err.contains("open_duration_secs=0"), "{err}");
+
+        let err = load_from("[protection.default.circuit_breaker]\nhalf_open_max_probes = 0")
+            .unwrap_err();
+        assert!(err.contains("half_open_max_probes=0"), "{err}");
+
+        // NaN / Infinity 防护
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+            let cfg = ProtectionConfig {
+                default: ServiceProtectionConfig {
+                    circuit_breaker: CircuitBreakerConfig {
+                        failure_rate_threshold: bad,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains("failure_rate_threshold"), "{err}");
+        }
+    }
+
+    #[test]
+    fn protection_outlier_validation_fails_fast() {
+        let err = load_from("[protection.default.outlier_detection]\nconsecutive_failures = 0")
+            .unwrap_err();
+        assert!(err.contains("consecutive_failures=0"), "{err}");
+
+        let err = load_from("[protection.default.outlier_detection]\nbase_ejection_secs = 0")
+            .unwrap_err();
+        assert!(err.contains("base_ejection_secs=0"), "{err}");
+
+        let err = load_from(
+            "[protection.default.outlier_detection]\nbase_ejection_secs = 60\nmax_ejection_secs = 30",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("max_ejection_secs=30") && err.contains("base_ejection_secs=60"),
+            "{err}"
+        );
+
+        // 服务覆写抬高 base_ejection_secs 超过 default 的 max_ejection_secs 也须 fail-fast
+        let err = load_from("[protection.services.s1.outlier_detection]\nbase_ejection_secs = 400")
+            .unwrap_err();
+        assert!(
+            err.contains("protection.services.s1") && err.contains("max_ejection_secs=300"),
+            "{err}"
+        );
+
+        let err = load_from("[protection.default.outlier_detection]\nmax_ejection_percent = 101")
+            .unwrap_err();
+        assert!(err.contains("max_ejection_percent=101"), "{err}");
+        assert!(
+            load_from("[protection.default.outlier_detection]\nmax_ejection_percent = 0").is_ok()
+        );
+        assert!(
+            load_from("[protection.default.outlier_detection]\nmax_ejection_percent = 100").is_ok()
+        );
+    }
+
+    #[test]
+    fn protection_retry_validation_fails_fast() {
+        let err = load_from("[protection.default.retry]\nmax_retries = 6").unwrap_err();
+        assert!(err.contains("max_retries=6"), "{err}");
+        assert!(load_from("[protection.default.retry]\nmax_retries = 0").is_ok());
+        assert!(load_from("[protection.default.retry]\nmax_retries = 5").is_ok());
+
+        let err = load_from("[protection.default.retry]\nretryable_methods = [\"BAD METHOD\"]")
+            .unwrap_err();
+        assert!(
+            err.contains("retryable_methods") && err.contains("BAD METHOD"),
+            "{err}"
+        );
+        let err = load_from("[protection.default.retry]\nretryable_methods = [\"\"]").unwrap_err();
+        assert!(err.contains("retryable_methods"), "{err}");
+
+        let err = load_from("[protection.default.retry]\nretryable_statuses = [499]").unwrap_err();
+        assert!(
+            err.contains("retryable_statuses") && err.contains("499"),
+            "{err}"
+        );
+        let err = load_from("[protection.default.retry]\nretryable_statuses = [600]").unwrap_err();
+        assert!(
+            err.contains("retryable_statuses") && err.contains("600"),
+            "{err}"
+        );
+        assert!(load_from("[protection.default.retry]\nretryable_statuses = [500, 599]").is_ok());
+
+        let err = load_from("[protection.default.retry]\nbudget_ratio = 0.0").unwrap_err();
+        assert!(err.contains("budget_ratio=0"), "{err}");
+        let err = load_from("[protection.default.retry]\nbudget_ratio = 1.1").unwrap_err();
+        assert!(err.contains("budget_ratio=1.1"), "{err}");
+        assert!(load_from("[protection.default.retry]\nbudget_ratio = 1.0").is_ok());
+
+        for bad in [f64::NAN, f64::INFINITY, -0.5] {
+            let cfg = ProtectionConfig {
+                default: ServiceProtectionConfig {
+                    retry: RetryConfig {
+                        budget_ratio: bad,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains("budget_ratio"), "{err}");
+        }
+    }
+
+    #[test]
+    fn invalid_env_override_values_fail_fast() {
+        let mut cfg = Config::default();
+        let err = cfg
+            .apply_resilience_env_overrides(|k| {
+                (k == "VELOX_MESH__LOAD_BALANCER__STRATEGY").then(|| "bogus".to_string())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("LOAD_BALANCER__STRATEGY") && err.contains("bogus"),
+            "{err}"
+        );
+
+        let err = cfg
+            .apply_resilience_env_overrides(|k| {
+                (k == "VELOX_MESH__PROTECTION__DEFAULT__RETRY__ENABLED")
+                    .then(|| "not_a_bool".to_string())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("PROTECTION__DEFAULT__RETRY__ENABLED") && err.contains("not_a_bool"),
+            "{err}"
+        );
     }
 }

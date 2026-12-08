@@ -7,19 +7,39 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
+use velox_common::metrics::{status_class, MetricsRegistry};
+use velox_common::trace::trace_middleware;
 
 use crate::error::AppError;
 use crate::registry::{InstanceView, Registry};
 use crate::store::SharedStore;
+
+const METRIC_HTTP_REQUESTS_TOTAL: &str = "velox_registry_http_requests_total";
+const METRIC_HTTP_REQUESTS_HELP: &str = "Total HTTP requests handled by velox-registry";
+const METRIC_HTTP_DURATION_SECONDS: &str = "velox_registry_http_request_duration_seconds";
+const METRIC_HTTP_DURATION_HELP: &str = "HTTP request latency in seconds for velox-registry";
+const METRIC_SERVICES_TOTAL: &str = "velox_registry_services_total";
+const METRIC_SERVICES_HELP: &str = "Current number of registered services";
+const METRIC_INSTANCES_TOTAL: &str = "velox_registry_instances_total";
+const METRIC_INSTANCES_HELP: &str = "Current number of registered instances by health status";
+const METRIC_WATCH_ACTIVE: &str = "velox_registry_watch_active_connections";
+const METRIC_WATCH_ACTIVE_HELP: &str = "Current number of active long-polling watch connections";
+const METRIC_EXPIRED_SWEPT_TOTAL: &str = "velox_registry_expired_swept_total";
+const METRIC_EXPIRED_SWEPT_HELP: &str = "Total number of expired instances swept";
+const METRIC_PERSIST_FAILURES_TOTAL: &str = "velox_registry_persist_failures_total";
+const METRIC_PERSIST_FAILURES_HELP: &str =
+    "Total number of registry persistence write-through failures";
 
 /// watch 超时缺省值（FR-10/Q5 定案：缺省精确 30s）
 pub const WATCH_TIMEOUT_DEFAULT_SECS: u64 = 30;
@@ -35,8 +55,49 @@ pub struct AppState {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
+    let metrics = MetricsRegistry::new();
+    metrics.set_gauge(METRIC_WATCH_ACTIVE, METRIC_WATCH_ACTIVE_HELP, &[], 0);
+    metrics.inc_counter(
+        METRIC_PERSIST_FAILURES_TOTAL,
+        METRIC_PERSIST_FAILURES_HELP,
+        &[],
+        0,
+    );
+
+    let weak_registry = Arc::downgrade(&state.registry);
+    metrics.register_collector(move |dyn_metrics| {
+        if let Some(reg) = weak_registry.upgrade() {
+            let stats = reg.metrics_stats();
+            dyn_metrics.gauge(
+                METRIC_SERVICES_TOTAL,
+                METRIC_SERVICES_HELP,
+                &[],
+                stats.services as i64,
+            );
+            dyn_metrics.gauge(
+                METRIC_INSTANCES_TOTAL,
+                METRIC_INSTANCES_HELP,
+                &[("healthy", "true")],
+                stats.healthy_instances as i64,
+            );
+            dyn_metrics.gauge(
+                METRIC_INSTANCES_TOTAL,
+                METRIC_INSTANCES_HELP,
+                &[("healthy", "false")],
+                stats.unhealthy_instances as i64,
+            );
+            dyn_metrics.counter(
+                METRIC_EXPIRED_SWEPT_TOTAL,
+                METRIC_EXPIRED_SWEPT_HELP,
+                &[],
+                stats.expired_swept_total,
+            );
+        }
+    });
+
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics_handler))
         .route("/api/v1/registry/services", get(list_services))
         .route(
             "/api/v1/registry/services/{name}/instances",
@@ -53,18 +114,113 @@ pub fn router(state: Arc<AppState>) -> Router {
         // v0.2 新增：长轮询订阅（追加，不动既有路由）
         .route("/api/v1/registry/watch", get(watch))
         .with_state(state)
+        .layer(Extension(Arc::clone(&metrics)))
+        .layer(axum::middleware::from_fn_with_state(
+            metrics,
+            http_metrics_middleware,
+        ))
+        .layer(axum::middleware::from_fn(|req, next| {
+            trace_middleware("velox-registry", req, next)
+        }))
+}
+
+/// 将请求路径归类为低基数 `endpoint` 标签值（防高基数标签膨胀）。
+fn classify_endpoint(path: &str) -> &'static str {
+    if path == "/healthz" {
+        return "healthz";
+    }
+    if path == "/metrics" {
+        return "metrics";
+    }
+    if path == "/api/v1/registry/watch" {
+        return "watch";
+    }
+    if path == "/api/v1/registry/services" {
+        return "services";
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/registry/services/") {
+        let mut segs = rest.split('/');
+        let name = segs.next();
+        let instances = segs.next();
+        let id = segs.next();
+        let tail = segs.next();
+        let extra = segs.next();
+        if name.is_some_and(|s| !s.is_empty()) && instances == Some("instances") {
+            return match (id, tail, extra) {
+                (None, None, None) => "instances",
+                (Some(s), None, None) if !s.is_empty() => "instances",
+                (Some(s), Some("heartbeat"), None) if !s.is_empty() => "heartbeat",
+                _ => "other",
+            };
+        }
+    }
+    "other"
+}
+
+/// HTTP RED 指标中间件：记录低基数请求计数与耗时直方图。
+async fn http_metrics_middleware(
+    State(metrics): State<Arc<MetricsRegistry>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let endpoint = classify_endpoint(req.uri().path());
+    let started = Instant::now();
+    let resp = next.run(req).await;
+    let sc = status_class(resp.status().as_u16());
+    metrics.inc_counter(
+        METRIC_HTTP_REQUESTS_TOTAL,
+        METRIC_HTTP_REQUESTS_HELP,
+        &[("endpoint", endpoint), ("status_class", sc)],
+        1,
+    );
+    metrics.observe_histogram(
+        METRIC_HTTP_DURATION_SECONDS,
+        METRIC_HTTP_DURATION_HELP,
+        &[("endpoint", endpoint)],
+        started.elapsed().as_secs_f64(),
+    );
+    resp
+}
+
+async fn metrics_handler(Extension(metrics): Extension<Arc<MetricsRegistry>>) -> Response {
+    metrics.http_response()
+}
+
+/// 挂起 watch 连接数的 RAII 守卫：进入等待 +1，唤醒/超时/关停/客户端提前断开时精确 -1。
+struct WatchActiveGuard {
+    metrics: Arc<MetricsRegistry>,
+}
+
+impl WatchActiveGuard {
+    fn enter(metrics: Arc<MetricsRegistry>) -> Self {
+        metrics.add_gauge(METRIC_WATCH_ACTIVE, METRIC_WATCH_ACTIVE_HELP, &[], 1);
+        Self { metrics }
+    }
+}
+
+impl Drop for WatchActiveGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .add_gauge(METRIC_WATCH_ACTIVE, METRIC_WATCH_ACTIVE_HELP, &[], -1);
+    }
 }
 
 /// 结构变更（注册/注销）后的写穿挂接（§4.7）：store 为 None（`enabled=false`）时
 /// 直接 Ok；失败 → `registry.mark_dirty()`（供周期任务重试，G2-1/TC-16）+
 /// ERROR 日志 + `AppError::Persist`（500，响应不含内部细节）。
-async fn persist_after_change(state: &AppState) -> Result<(), AppError> {
+async fn persist_after_change(state: &AppState, metrics: &MetricsRegistry) -> Result<(), AppError> {
     let Some(store) = &state.store else {
         return Ok(());
     };
     let registry = &state.registry;
     if let Err(e) = store.flush(|| registry.snapshot()).await {
         registry.mark_dirty();
+        metrics.inc_counter(
+            METRIC_PERSIST_FAILURES_TOTAL,
+            METRIC_PERSIST_FAILURES_HELP,
+            &[],
+            1,
+        );
         tracing::error!(error = %e, "registry state persist failed");
         return Err(AppError::Persist(e.to_string()));
     }
@@ -85,6 +241,7 @@ struct RegisterRequest {
 
 async fn register(
     State(state): State<Arc<AppState>>,
+    Extension(metrics): Extension<Arc<MetricsRegistry>>,
     Path(service): Path<String>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<InstanceView>, AppError> {
@@ -92,7 +249,7 @@ async fn register(
         .registry
         .register(&service, req.address, req.port, req.metadata);
     // 注册成功 ⇒ 已落盘（Q3）：响应前 await flush
-    persist_after_change(&state).await?;
+    persist_after_change(&state, &metrics).await?;
     Ok(Json(view))
 }
 
@@ -128,6 +285,7 @@ async fn heartbeat(
 
 async fn deregister(
     State(state): State<Arc<AppState>>,
+    Extension(metrics): Extension<Arc<MetricsRegistry>>,
     Path((service, id)): Path<(String, Uuid)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     state
@@ -135,7 +293,7 @@ async fn deregister(
         .deregister(&service, id)
         .map_err(AppError::Registry)?;
     // 注销成功 ⇒ 已落盘（Q3）：响应前 await flush
-    persist_after_change(&state).await?;
+    persist_after_change(&state, &metrics).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -185,6 +343,7 @@ fn should_wait_for_change(index: Option<u64>, current_version: u64) -> bool {
 /// 空值等）最先映射 400 `invalid_parameter`，仅本端点捕获；既有端点错误行为不变。
 async fn watch(
     State(state): State<Arc<AppState>>,
+    Extension(metrics): Extension<Arc<MetricsRegistry>>,
     params: Result<Query<WatchQuery>, QueryRejection>,
 ) -> Result<Json<WatchResponse>, AppError> {
     // 步骤 1：参数解析（先于一切业务分支）
@@ -213,6 +372,7 @@ async fn watch(
             services,
         }));
     }
+    let _active_guard = WatchActiveGuard::enter(metrics);
     loop {
         tokio::select! {
             changed = changes.changed() => {
@@ -237,6 +397,7 @@ async fn watch(
             }
         }
     }
+    drop(_active_guard);
     let (version, services) = state.registry.watch_snapshot();
     Ok(Json(WatchResponse {
         index: version,
@@ -549,6 +710,28 @@ mod tests {
         // index 过大（B-7）→ 立即返回并以响应内新 index 纠正客户端
         let v = watch_once(&app, "/api/v1/registry/watch?index=99&timeout_secs=5").await;
         assert_eq!(v["index"], 1);
+    }
+
+    #[test]
+    fn classify_endpoint_is_low_cardinality() {
+        assert_eq!(classify_endpoint("/healthz"), "healthz");
+        assert_eq!(classify_endpoint("/metrics"), "metrics");
+        assert_eq!(classify_endpoint("/api/v1/registry/services"), "services");
+        assert_eq!(classify_endpoint("/api/v1/registry/watch"), "watch");
+        assert_eq!(
+            classify_endpoint("/api/v1/registry/services/order/instances"),
+            "instances"
+        );
+        assert_eq!(
+            classify_endpoint("/api/v1/registry/services/order/instances/1234"),
+            "instances"
+        );
+        assert_eq!(
+            classify_endpoint("/api/v1/registry/services/order/instances/1234/heartbeat"),
+            "heartbeat"
+        );
+        assert_eq!(classify_endpoint("/api/v1/registry/unknown"), "other");
+        assert_eq!(classify_endpoint("/"), "other");
     }
 
     fn get_req(uri: &str) -> axum::http::Request<axum::body::Body> {

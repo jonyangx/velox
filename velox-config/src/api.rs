@@ -2,12 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::extract::{Path, State};
-use axum::middleware;
+use axum::extract::{Path, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use velox_common::metrics::{status_class, MetricsRegistry};
 
 use crate::error::AppError;
 use crate::limit::{self, ConcurrencyLimit};
@@ -29,11 +32,71 @@ where
     routes.route_layer(middleware::from_fn_with_state(limit, limit::guard))
 }
 
+/// 为路由附加可观测性能力：在限流层之外注册 `GET /metrics`（与 `/healthz` 同级豁免 429），
+/// 并挂载 HTTP RED 指标中间件与 W3C `traceparent` / `x-request-id` 中间件。
+pub fn with_observability<S>(
+    routes: Router<S>,
+    store: &Arc<Store>,
+    limit: ConcurrencyLimit,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let metrics = MetricsRegistry::new();
+    let weak_store = Arc::downgrade(store);
+    metrics.register_collector(move |dyn_metrics| {
+        dyn_metrics.counter(
+            "velox_config_rate_limited_total",
+            "Total requests rejected by instance concurrency limit",
+            &[],
+            limit.rejected_total(),
+        );
+        if let Some(store) = weak_store.upgrade() {
+            let stats = store.metrics_stats();
+            dyn_metrics.counter(
+                "velox_config_cache_hits_total",
+                "Total config namespace read cache hits",
+                &[],
+                stats.cache_hits,
+            );
+            dyn_metrics.counter(
+                "velox_config_cache_misses_total",
+                "Total config namespace read cache misses",
+                &[],
+                stats.cache_misses,
+            );
+            dyn_metrics.counter(
+                "velox_config_db_errors_total",
+                "Total SQLite/IO storage errors in config store",
+                &[],
+                stats.db_errors,
+            );
+        }
+    });
+
+    let metrics_for_route = Arc::clone(&metrics);
+    routes
+        .route(
+            "/metrics",
+            get(move || {
+                let metrics = Arc::clone(&metrics_for_route);
+                async move { metrics.http_response() }
+            }),
+        )
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            http_metrics_middleware,
+        ))
+        .layer(middleware::from_fn(|req, next| {
+            velox_common::trace::trace_middleware("velox-config", req, next)
+        }))
+}
+
 /// 签名变更：新增上限参数。仅 main.rs 调用，无外部消费者，非破坏性。
 pub fn router(store: Arc<Store>, max_concurrent_requests: usize) -> Router {
     let limit = ConcurrencyLimit::new(max_concurrent_requests);
-    limit_routes(
-        limit,
+    let routes = limit_routes(
+        limit.clone(),
         Router::new()
             .route(
                 "/api/v1/config/{namespace}/{key}",
@@ -42,8 +105,54 @@ pub fn router(store: Arc<Store>, max_concurrent_requests: usize) -> Router {
             .route("/api/v1/config/{namespace}", get(list_namespace))
             .route("/api/v1/config", get(list_namespaces)),
     )
-    .route("/healthz", get(healthz)) // 豁免限流（Q1 默认方案）
-    .with_state(store)
+    .route("/healthz", get(healthz)); // 豁免限流（Q1 默认方案）
+
+    with_observability(routes, &store, limit).with_state(store)
+}
+
+/// 低基数端点归类（严禁将 namespace / key 原始路径写入 Prometheus 标签）。
+fn classify_endpoint(path: &str) -> &'static str {
+    match path {
+        "/healthz" => "healthz",
+        "/metrics" => "metrics",
+        "/api/v1/config" => "namespaces",
+        _ => {
+            if let Some(rest) = path.strip_prefix("/api/v1/config/") {
+                let mut segs = rest.split('/');
+                match (segs.next(), segs.next(), segs.next()) {
+                    (Some(ns), None, None) if !ns.is_empty() => "namespace",
+                    (Some(ns), Some(key), None) if !ns.is_empty() && !key.is_empty() => "item",
+                    _ => "other",
+                }
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+async fn http_metrics_middleware(
+    State(metrics): State<Arc<MetricsRegistry>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let endpoint = classify_endpoint(req.uri().path());
+    let started = Instant::now();
+    let resp = next.run(req).await;
+    let status = status_class(resp.status().as_u16());
+    metrics.inc_counter(
+        "velox_config_http_requests_total",
+        "Total HTTP requests handled by velox-config",
+        &[("endpoint", endpoint), ("status_class", status)],
+        1,
+    );
+    metrics.observe_histogram(
+        "velox_config_http_request_duration_seconds",
+        "HTTP request latency in seconds for velox-config",
+        &[("endpoint", endpoint)],
+        started.elapsed().as_secs_f64(),
+    );
+    resp
 }
 
 async fn healthz() -> Json<Value> {
@@ -178,5 +287,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn classify_endpoint_keeps_low_cardinality() {
+        assert_eq!(classify_endpoint("/healthz"), "healthz");
+        assert_eq!(classify_endpoint("/metrics"), "metrics");
+        assert_eq!(classify_endpoint("/api/v1/config"), "namespaces");
+        assert_eq!(classify_endpoint("/api/v1/config/svc-a"), "namespace");
+        assert_eq!(classify_endpoint("/api/v1/config/svc-a/key1"), "item");
+        assert_eq!(classify_endpoint("/api/v1/config/"), "other");
+        assert_eq!(classify_endpoint("/api/v1/config/svc-a/"), "other");
+        assert_eq!(classify_endpoint("/api/v1/config/a/b/c"), "other");
+        assert_eq!(classify_endpoint("/nope"), "other");
     }
 }

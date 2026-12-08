@@ -1,5 +1,6 @@
 //! 实例级并发上限：超限立即 429，不排队（自保护手段，非业务限流）。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -9,11 +10,12 @@ use tokio::sync::Semaphore;
 
 use crate::error::TooManyRequests;
 
-/// 全局并发名额持有者；Clone 共享同一信号量（`from_fn_with_state` 的 state）。
+/// 全局并发名额持有者；Clone 共享同一信号量与拒绝计数（`from_fn_with_state` 的 state）。
 #[derive(Clone)]
 pub struct ConcurrencyLimit {
     semaphore: Arc<Semaphore>,
     max: usize,
+    rejected_total: Arc<AtomicU64>,
 }
 
 impl ConcurrencyLimit {
@@ -21,11 +23,17 @@ impl ConcurrencyLimit {
         Self {
             semaphore: Arc::new(Semaphore::new(max)),
             max,
+            rejected_total: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn max(&self) -> usize {
         self.max
+    }
+
+    /// 累计因并发超限被 429 拒绝的请求次数（供 `/metrics` 动态采集）。
+    pub fn rejected_total(&self) -> u64 {
+        self.rejected_total.load(Ordering::Relaxed)
     }
 }
 
@@ -40,6 +48,7 @@ pub(crate) async fn guard(
     match limit.semaphore.clone().try_acquire_owned() {
         Ok(_permit) => next.run(req).await, // _permit 在响应构造完成后 Drop → 归还名额
         Err(_) => {
+            limit.rejected_total.fetch_add(1, Ordering::Relaxed);
             // NFR-2 / AC-7：每次拒绝一条 warn，含上限与路径
             tracing::warn!(
                 limit = limit.max(),
@@ -278,6 +287,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        release_tx.send_replace(true);
+        assert_eq!(holder.await.unwrap().unwrap().status(), StatusCode::OK);
+    }
+
+    /// 每次 429 拒绝都会递增共享 `rejected_total`，Clone 视图一致。
+    #[tokio::test]
+    async fn rejected_total_increments_on_429() {
+        let (started_tx, mut started_rx) = mpsc::channel(8);
+        let (release_tx, release_rx) = watch::channel(false);
+        let latch = Latch {
+            started_tx,
+            release_rx,
+        };
+        let limit = super::ConcurrencyLimit::new(1);
+        let observer = limit.clone();
+        let app =
+            limit_routes(limit, Router::new().route("/a", get(latched_handler))).with_state(latch);
+
+        assert_eq!(observer.rejected_total(), 0);
+        let holder = tokio::spawn(app.clone().oneshot(request("GET", "/a")));
+        started_rx.recv().await.unwrap();
+
+        let res = app.clone().oneshot(request("GET", "/a")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(observer.rejected_total(), 1);
 
         release_tx.send_replace(true);
         assert_eq!(holder.await.unwrap().unwrap().status(), StatusCode::OK);

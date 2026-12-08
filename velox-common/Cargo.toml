@@ -1,6 +1,6 @@
 [package]
 name = "velox-common"
-description = "velox 通用基础库：log 组件（本地文件 rotate/等级链解析/无反馈运维报告），为后续公共组件预留扩展位"
+description = "velox 通用基础库：log、metrics（Prometheus 0.0.4）、trace（W3C traceparent）组件与测试支撑"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ authors.workspace = true
 
 [features]
 default = []
+# HTTP 可观测性中间件与 /metrics 响应导出（供运行时子系统启用）
+http-obs = ["dep:axum", "dep:uuid"]
 # 仅测试支撑特性（供各子系统 [dev-dependencies] 启用）：内存日志假 sink + 公共本地 Mock Server
 test-support = ["dep:axum", "dep:tokio", "dep:serde_json", "dep:uuid"]
 

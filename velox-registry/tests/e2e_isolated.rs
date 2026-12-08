@@ -736,3 +736,246 @@ async fn r5_subprocess_config_fail_fast_env_override_and_graceful_shutdown() {
         "优雅退出后持久化快照文件应存在"
     );
 }
+
+// ============================================================================
+// R6：Prometheus /metrics 抓取与 W3C traceparent / x-request-id 响应头（TC-3.1）
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r6_prometheus_metrics_and_traceparent_headers() {
+    use velox_common::metrics::PROMETHEUS_CONTENT_TYPE;
+    use velox_common::trace::{parse_traceparent, REQUEST_ID_HEADER, TRACEPARENT_HEADER};
+
+    init_test_tracing();
+    let client = http_client();
+    let dir = TempDirGuard::new("velox-registry-e2e-r6").unwrap();
+    let store = Arc::new(SnapshotStore::open(dir.path()).unwrap());
+    let srv = spawn_in_process_registry(
+        Arc::new(Registry::new(Duration::from_secs(30))),
+        Some(Arc::clone(&store)),
+    )
+    .await;
+    let base = &srv.base_url;
+
+    let fetch_metrics = |base_url: String, c: Client| async move {
+        let resp = c
+            .get(format!("{base_url}/metrics"))
+            .send()
+            .await
+            .expect("GET /metrics 失败");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            ct.starts_with("text/plain; version=0.0.4") && ct == PROMETHEUS_CONTENT_TYPE,
+            "unexpected content-type: {ct}"
+        );
+        resp.text().await.expect("读取 /metrics 响应体失败")
+    };
+
+    // ① 注册 2 个实例（A/B），验证服务与健康实例指标及 HTTP RED 指标
+    for (addr, port) in [("10.0.6.1", 9001u16), ("10.0.6.2", 9002u16)] {
+        let r = client
+            .post(format!("{base}/api/v1/registry/services/obs-svc/instances"))
+            .json(&json!({ "address": addr, "port": port }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    let body = fetch_metrics(base.clone(), client.clone()).await;
+    assert!(
+        body.lines().any(|l| l == "velox_registry_services_total 1"),
+        "expected services_total=1:\n{body}"
+    );
+    assert!(
+        body.lines()
+            .any(|l| l == r#"velox_registry_instances_total{healthy="true"} 2"#),
+        "expected healthy instances=2:\n{body}"
+    );
+    assert!(
+        body.lines()
+            .any(|l| l == r#"velox_registry_instances_total{healthy="false"} 0"#),
+        "expected unhealthy instances=0:\n{body}"
+    );
+    assert!(
+        body.lines().any(|l| {
+            l == r#"velox_registry_http_requests_total{endpoint="instances",status_class="2xx"} 2"#
+        }),
+        "expected RED counter for instances:\n{body}"
+    );
+    assert!(
+        body.contains(
+            r#"velox_registry_http_request_duration_seconds_bucket{endpoint="instances""#
+        ),
+        "expected RED histogram for instances:\n{body}"
+    );
+
+    // ② 挂起 watch 期间 active_connections == 1；注册新实例唤醒后归 0
+    let cur_index = srv.registry.version();
+    let watch_handle = {
+        let c = client.clone();
+        let url = format!("{base}/api/v1/registry/watch?index={cur_index}&timeout_secs=10");
+        tokio::spawn(async move {
+            let resp = c.get(url).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<Value>().await.unwrap()
+        })
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_active = false;
+    while Instant::now() < deadline {
+        let snap = fetch_metrics(base.clone(), client.clone()).await;
+        if snap
+            .lines()
+            .any(|l| l == "velox_registry_watch_active_connections 1")
+        {
+            saw_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_active,
+        "挂起 watch 期间未观测到 active_connections == 1"
+    );
+
+    // 注册实例 C 唤醒挂起的 watch
+    let wake_resp = client
+        .post(format!("{base}/api/v1/registry/services/obs-svc/instances"))
+        .json(&json!({ "address": "10.0.6.3", "port": 9003 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wake_resp.status(), StatusCode::OK);
+
+    let watch_json = tokio::time::timeout(Duration::from_secs(2), watch_handle)
+        .await
+        .expect("watch 应在 2s 内被唤醒")
+        .expect("watch task 失败");
+    assert_eq!(watch_json["index"], cur_index + 1);
+
+    let after_wake = fetch_metrics(base.clone(), client.clone()).await;
+    assert!(
+        after_wake
+            .lines()
+            .any(|l| l == "velox_registry_watch_active_connections 0"),
+        "watch 唤醒后 active_connections 应归 0:\n{after_wake}"
+    );
+
+    // ③ 阻塞 .tmp 触发写穿 500 persist_failed，断言 persist_failures_total == 1
+    let tmp_blocker = dir.path().join("registry").join("registry-state.json.tmp");
+    std::fs::create_dir_all(&tmp_blocker).unwrap();
+    let fault_resp = client
+        .post(format!("{base}/api/v1/registry/services/obs-svc/instances"))
+        .json(&json!({ "address": "10.0.6.4", "port": 9004 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fault_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let fault_body: Value = fault_resp.json().await.unwrap();
+    assert_eq!(fault_body["code"], "persist_failed");
+    std::fs::remove_dir_all(&tmp_blocker).unwrap();
+
+    let after_fault = fetch_metrics(base.clone(), client.clone()).await;
+    assert!(
+        after_fault
+            .lines()
+            .any(|l| l == "velox_registry_persist_failures_total 1"),
+        "写穿失败后 persist_failures_total 应为 1:\n{after_fault}"
+    );
+
+    // ④ 短 TTL 过期后调 sweep_expired()，断言 expired_swept_total 递增
+    let srv_short =
+        spawn_in_process_registry(Arc::new(Registry::new(Duration::from_millis(120))), None).await;
+    let short_base = &srv_short.base_url;
+    for (addr, port) in [("10.0.7.1", 9101u16), ("10.0.7.2", 9102u16)] {
+        let r = client
+            .post(format!(
+                "{short_base}/api/v1/registry/services/exp-svc/instances"
+            ))
+            .json(&json!({ "address": addr, "port": port }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let before_sweep = fetch_metrics(short_base.clone(), client.clone()).await;
+    assert!(
+        before_sweep
+            .lines()
+            .any(|l| l == r#"velox_registry_instances_total{healthy="false"} 2"#),
+        "过期未剔除前应统计为 unhealthy=2:\n{before_sweep}"
+    );
+    assert_eq!(srv_short.registry.sweep_expired(), 2);
+    let after_sweep = fetch_metrics(short_base.clone(), client.clone()).await;
+    assert!(
+        after_sweep
+            .lines()
+            .any(|l| l == "velox_registry_expired_swept_total 2"),
+        "sweep 后 expired_swept_total 应递增为 2:\n{after_sweep}"
+    );
+
+    // ⑤ W3C traceparent / x-request-id 透传与自动生成
+    let incoming_tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let incoming_parent = "00f067aa0ba902b7";
+    let incoming_tp = format!("00-{incoming_tid}-{incoming_parent}-01");
+    let incoming_rid = "req-registry-r6-001";
+
+    let traced = client
+        .get(format!("{base}/api/v1/registry/services"))
+        .header(TRACEPARENT_HEADER, &incoming_tp)
+        .header(REQUEST_ID_HEADER, incoming_rid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(traced.status(), StatusCode::OK);
+    let resp_tp = traced
+        .headers()
+        .get(TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("响应应回写 traceparent");
+    let (resp_tid, resp_span, resp_flags) =
+        parse_traceparent(resp_tp).expect("响应 traceparent 应合法");
+    assert_eq!(
+        resp_tid, incoming_tid,
+        "响应 traceparent 必须保留同 trace_id"
+    );
+    assert_ne!(resp_span, incoming_parent, "服务端应生成独立 span_id");
+    assert_eq!(resp_flags, 0x01);
+    let resp_rid = traced
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("响应应回写 x-request-id");
+    assert_eq!(resp_rid, incoming_rid);
+
+    // 不带 traceparent / x-request-id 时自动生成合法 traceparent 且 x-request-id == trace_id
+    let untraced = client
+        .get(format!("{base}/api/v1/registry/services"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(untraced.status(), StatusCode::OK);
+    let gen_tp = untraced
+        .headers()
+        .get(TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("缺失入站头时应自动生成 traceparent");
+    let (gen_tid, _, gen_flags) =
+        parse_traceparent(gen_tp).expect("自动生成的 traceparent 必须符合 W3C 规范");
+    assert_eq!(gen_flags, 0x01);
+    let gen_rid = untraced
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("缺失入站头时应回写 x-request-id");
+    assert_eq!(gen_rid, gen_tid);
+}

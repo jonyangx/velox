@@ -8,7 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-velox-common.workspace = true
+velox-common = { workspace = true, features = ["http-obs"] }
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true

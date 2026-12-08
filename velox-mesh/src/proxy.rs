@@ -10,17 +10,24 @@
 //! 失败隔离（§4.10）：插件同步调用 catch_unwind、异步 send 经 tokio::spawn 任务
 //! 边界，panic → 插件 Failed + `plugin_failed`，进程不退出（AC-10）。
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde_json::json;
+use tracing::Instrument;
+use uuid::Uuid;
+use velox_common::metrics::{status_class, MetricsRegistry};
+use velox_common::trace::{TraceContext, REQUEST_ID_HEADER, TRACEPARENT_HEADER};
 
-use crate::plugins::{RequestCtx, Transport};
+use crate::plugins::{OutboundPlan, RequestCtx, Transport};
 use crate::probe;
+use crate::protection::CbOutcome;
 use crate::stream::{FlowLimit, InflightGuard};
 use crate::MeshRuntime;
 
@@ -39,26 +46,68 @@ pub enum ProxyError {
     /// 请求路由经 failed 插件（形态命中或链选择/任务 panic 时）
     #[error("plugin failed: {0}")]
     PluginFailed(String),
+    /// 服务级限流触发（QPS 令牌桶或最大并发信号量超限，005 FR-1）
+    #[error("service '{service}' rate limited")]
+    RateLimited {
+        service: String,
+        retry_after_secs: u64,
+    },
+    /// 服务级熔断器处于 Open 或 HalfOpen 探针槽位已满（005 FR-2）
+    #[error("service '{service}' circuit breaker open")]
+    CircuitOpen { service: String },
+}
+
+impl ProxyError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            ProxyError::NoInstance(_) => StatusCode::NOT_FOUND,
+            ProxyError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            ProxyError::ProtocolDisabled(_)
+            | ProxyError::TransportUnavailable(_)
+            | ProxyError::PluginFailed(_)
+            | ProxyError::CircuitOpen { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            ProxyError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+        }
+    }
 }
 
 impl IntoResponse for ProxyError {
     fn into_response(self) -> Response {
-        let (status, code) = match &self {
-            ProxyError::NoInstance(_) => (StatusCode::NOT_FOUND, "no_healthy_instance"),
-            ProxyError::Upstream(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
+        let (status, code, retry_after) = match &self {
+            ProxyError::NoInstance(_) => (StatusCode::NOT_FOUND, "no_healthy_instance", None),
+            ProxyError::Upstream(_) => (StatusCode::BAD_GATEWAY, "upstream_error", None),
             ProxyError::ProtocolDisabled(_) => {
-                (StatusCode::SERVICE_UNAVAILABLE, "protocol_disabled")
+                (StatusCode::SERVICE_UNAVAILABLE, "protocol_disabled", None)
             }
-            ProxyError::TransportUnavailable(_) => {
-                (StatusCode::SERVICE_UNAVAILABLE, "transport_unavailable")
+            ProxyError::TransportUnavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transport_unavailable",
+                None,
+            ),
+            ProxyError::PluginFailed(_) => (StatusCode::SERVICE_UNAVAILABLE, "plugin_failed", None),
+            ProxyError::RateLimited {
+                retry_after_secs, ..
+            } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                Some(*retry_after_secs),
+            ),
+            ProxyError::CircuitOpen { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, "circuit_open", None)
             }
-            ProxyError::PluginFailed(_) => (StatusCode::SERVICE_UNAVAILABLE, "plugin_failed"),
         };
-        (
+        let mut resp = (
             status,
             Json(json!({ "code": code, "message": self.to_string() })),
         )
-            .into_response()
+            .into_response();
+        if let Some(secs) = retry_after {
+            if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, val);
+            }
+        }
+        resp
     }
 }
 
@@ -184,17 +233,95 @@ pub(crate) fn filter_request_headers(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
+// —— 数据面 Prometheus 指标名、帮助文本与 RAII 在途计数守卫（006）——
+
+const METRIC_REQUESTS_TOTAL: &str = "velox_mesh_requests_total";
+const HELP_REQUESTS_TOTAL: &str = "Total proxied HTTP requests handled by velox-mesh";
+const METRIC_REQUEST_DURATION_SECONDS: &str = "velox_mesh_request_duration_seconds";
+const HELP_REQUEST_DURATION_SECONDS: &str = "End-to-end proxy request duration in seconds";
+const METRIC_INFLIGHT_REQUESTS: &str = "velox_mesh_inflight_requests";
+const HELP_INFLIGHT_REQUESTS: &str = "Currently in-flight proxy requests per service";
+
+/// 在途代理请求 RAII 守卫：进入真实代理时 +1，任意返回路径或 Future 取消时 Drop 自动 -1。
+struct InflightMetricsGuard {
+    metrics: Arc<MetricsRegistry>,
+    service: String,
+}
+
+impl InflightMetricsGuard {
+    fn enter(metrics: Arc<MetricsRegistry>, service: String) -> Self {
+        metrics.add_gauge(
+            METRIC_INFLIGHT_REQUESTS,
+            HELP_INFLIGHT_REQUESTS,
+            &[("service", service.as_str())],
+            1,
+        );
+        Self { metrics, service }
+    }
+}
+
+impl Drop for InflightMetricsGuard {
+    fn drop(&mut self) {
+        self.metrics.add_gauge(
+            METRIC_INFLIGHT_REQUESTS,
+            HELP_INFLIGHT_REQUESTS,
+            &[("service", self.service.as_str())],
+            -1,
+        );
+    }
+}
+
+fn record_proxy_metrics(
+    metrics: &MetricsRegistry,
+    service: &str,
+    protocol: &'static str,
+    status: u16,
+    started: Instant,
+) {
+    let sc = status_class(status);
+    metrics.inc_counter(
+        METRIC_REQUESTS_TOTAL,
+        HELP_REQUESTS_TOTAL,
+        &[
+            ("service", service),
+            ("protocol", protocol),
+            ("status_class", sc),
+        ],
+        1,
+    );
+    metrics.observe_histogram(
+        METRIC_REQUEST_DURATION_SECONDS,
+        HELP_REQUEST_DURATION_SECONDS,
+        &[("service", service)],
+        started.elapsed().as_secs_f64(),
+    );
+}
+
 /// 入口：`/proxy/{service}`（无尾路径）。
 #[allow(clippy::too_many_arguments)]
 pub async fn proxy_root(
     State(rt): State<Arc<MeshRuntime>>,
     Path(service): Path<String>,
+    trace_ext: Option<Extension<TraceContext>>,
     method: Method,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    forward(rt, service, String::new(), method, headers, query, body).await
+    let trace_ctx = trace_ext
+        .map(|Extension(ctx)| ctx)
+        .unwrap_or_else(|| TraceContext::from_headers(&headers));
+    forward(
+        rt,
+        service,
+        String::new(),
+        trace_ctx,
+        method,
+        headers,
+        query,
+        body,
+    )
+    .await
 }
 
 /// 入口：`/proxy/{service}/{*rest}`（带尾路径）。
@@ -202,12 +329,16 @@ pub async fn proxy_root(
 pub async fn proxy_rest(
     State(rt): State<Arc<MeshRuntime>>,
     Path((service, rest)): Path<(String, String)>,
+    trace_ext: Option<Extension<TraceContext>>,
     method: Method,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    forward(rt, service, rest, method, headers, query, body).await
+    let trace_ctx = trace_ext
+        .map(|Extension(ctx)| ctx)
+        .unwrap_or_else(|| TraceContext::from_headers(&headers));
+    forward(rt, service, rest, trace_ctx, method, headers, query, body).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,11 +346,13 @@ async fn forward(
     rt: Arc<MeshRuntime>,
     service: String,
     rest: String,
+    trace_ctx: TraceContext,
     method: Method,
     headers: HeaderMap,
     query: Option<String>,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
+    let started = Instant::now();
     let plugins = Arc::clone(&rt.plugins);
     let path = normalized_forward_path(&rest);
     let ctx = RequestCtx {
@@ -230,16 +363,44 @@ async fn forward(
 
     // ① 形态守卫（§4.4.3/KD-7）：命中未启用/Draining 插件 → 503 protocol_disabled；
     //    failed 插件命中 → 503 plugin_failed；classify panic → Failed + plugin_failed
-    let form_hits = plugins.check_forms_and_collect(&ctx)?;
+    let form_hits = match plugins.check_forms_and_collect(&ctx) {
+        Ok(hits) => hits,
+        Err(err) => {
+            let code = err.status_code().as_u16();
+            record_proxy_metrics(&rt.metrics, &service, "guard", code, started);
+            tracing::warn!(
+                service = %service,
+                protocol = "guard",
+                status = code,
+                error = %err,
+                "proxy request failed"
+            );
+            return Err(err);
+        }
+    };
 
     // ② 请求分类（D-4）：发送通道与超时口径（Normal=总超时 / Streaming=空闲超时）
     let class = classify_request(&method, &headers);
 
     // ③ 出站链解析（§4.3.4）：空链 → 503 transport_unavailable
-    let plan = plugins.resolve_outbound(class)?;
+    let plan = match plugins.resolve_outbound(class) {
+        Ok(plan) => plan,
+        Err(err) => {
+            let code = err.status_code().as_u16();
+            record_proxy_metrics(&rt.metrics, &service, "guard", code, started);
+            tracing::warn!(
+                service = %service,
+                protocol = "guard",
+                status = code,
+                error = %err,
+                "proxy request failed"
+            );
+            return Err(err);
+        }
+    };
 
     // ④ 探测分流（D-5）：仅链 == [h1] 时拦截（001 分支原样，probe.rs 零改动；
-    //    在 pick() 之前分流、转发前截断——上游请求数增量恒为 0，结构性保证）；
+    //    在 pick() 之前分流、转发前截断——上游请求数增量恒为 0，且零业务指标污染）；
     //    其余路径探测头按普通头透传（hop-by-hop 名单不含它）
     if plan.is_h1_only() && is_probe_request(&headers) {
         let report = probe::run_probe(
@@ -253,81 +414,321 @@ async fn forward(
         return Ok((StatusCode::OK, Json(report)).into_response());
     }
 
-    // ⑤ pick（语义不变）→ 逐传输尝试（仅 h3 建立期失败回退）→ 流式回吐
-    let target = rt
-        .mesh
-        .discovery
-        .pick(&service)
-        .ok_or_else(|| ProxyError::NoInstance(service.clone()))?;
+    // ⑤ 真实代理路径：在途计数 RAII 守卫 + RED 指标记账
+    let _inflight = InflightMetricsGuard::enter(Arc::clone(&rt.metrics), service.clone());
+    let metrics = Arc::clone(&rt.metrics);
+    match execute_proxy(
+        rt,
+        &service,
+        &rest,
+        &trace_ctx,
+        &method,
+        &headers,
+        query.as_deref(),
+        body,
+        class,
+        &plan,
+        &form_hits,
+    )
+    .await
+    {
+        Ok((resp, protocol)) => {
+            record_proxy_metrics(
+                &metrics,
+                &service,
+                protocol,
+                resp.status().as_u16(),
+                started,
+            );
+            Ok(resp)
+        }
+        Err((err, protocol)) => {
+            let code = err.status_code().as_u16();
+            record_proxy_metrics(&metrics, &service, protocol, code, started);
+            tracing::warn!(
+                service = %service,
+                protocol = protocol,
+                status = code,
+                error = %err,
+                "proxy request failed"
+            );
+            Err(err)
+        }
+    }
+}
 
-    let url = build_target_url(&target.base_url(), &rest, query.as_deref());
-    let filtered_headers = filter_request_headers(&headers);
+#[allow(clippy::too_many_arguments)]
+async fn execute_proxy(
+    rt: Arc<MeshRuntime>,
+    service: &str,
+    rest: &str,
+    trace_ctx: &TraceContext,
+    method: &Method,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    body: Bytes,
+    class: RequestClass,
+    plan: &OutboundPlan,
+    form_hits: &[String],
+) -> Result<(Response, &'static str), (ProxyError, &'static str)> {
+    let plugins = Arc::clone(&rt.plugins);
 
-    // 应用插件在途 guard（a2a-card 命中等）：覆盖整个转发请求（跨回退尝试连续，
+    // 流量韧性保护链（005 FR-1~FR-5）：限流 → 熔断 → 选例 + 安全重试循环 → 逐传输尝试 → 流式回吐
+    let sp = rt.protection.resolve(service);
+    let lease = sp.try_acquire_rate_limit().map_err(|rej| {
+        (
+            ProxyError::RateLimited {
+                service: service.to_string(),
+                retry_after_secs: rej.retry_after_secs,
+            },
+            "protection",
+        )
+    })?;
+    let cb_permit = sp.before_circuit_request().map_err(|_| {
+        (
+            ProxyError::CircuitOpen {
+                service: service.to_string(),
+            },
+            "protection",
+        )
+    })?;
+    sp.record_retry_request();
+
+    let request_deadline = Instant::now() + rt.request_timeout;
+    let max_retries = sp.max_retries();
+    let mut filtered_headers = filter_request_headers(headers);
+    // W3C traceparent / x-request-id 下游透传（006：覆盖入站 traceparent 为同 trace_id 子级 span）
+    if let Ok(val) = HeaderValue::from_str(&trace_ctx.child_traceparent()) {
+        filtered_headers.insert(HeaderName::from_static(TRACEPARENT_HEADER), val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&trace_ctx.request_id) {
+        filtered_headers.insert(HeaderName::from_static(REQUEST_ID_HEADER), val);
+    }
+
+    // 应用插件在途 guard（a2a-card 命中等）：覆盖整个转发请求（跨重试与回退连续，
     // fork 出等价句柄附着各次尝试的 body，drain 收敛依据 §4.9.3）
     let app_guards: Vec<InflightGuard> = form_hits
         .iter()
         .filter_map(|name| plugins.acquire_inflight(name))
         .collect();
 
-    tracing::debug!(service = %service, target = %target.base_url(), chain = ?plan.chain(), class = ?class, "proxying request");
+    let mut excluded: HashSet<Uuid> = HashSet::new();
+    let mut last_response: Option<(Response, &'static str)> = None;
+    let mut last_error: Option<(String, &'static str)> = None;
 
-    for transport in plan.chain().iter().copied() {
-        let Some(tguard) = plugins.acquire_inflight(transport.as_str()) else {
-            continue;
+    for attempt in 0..=max_retries {
+        let picked =
+            rt.mesh
+                .discovery
+                .pick_with_policy(service, sp.lb_strategy, &excluded, |eps| {
+                    sp.filter_outliers(eps)
+                });
+        let Some((target, inst_guard)) = picked else {
+            if attempt == 0 {
+                cb_permit.cancel();
+                return Err((ProxyError::NoInstance(service.to_string()), "protection"));
+            }
+            // 重试轮已无其余可用候选实例，退出循环并回报上一轮失败结果
+            break;
         };
-        let mut guards: Vec<InflightGuard> = app_guards.iter().map(InflightGuard::fork).collect();
-        guards.push(tguard);
-        let cancel = plugins.cancel_receiver(transport.as_str());
 
-        let handle = tokio::spawn(dispatch_send(DispatchParams {
-            rt: Arc::clone(&rt),
-            transport,
-            target_host: target.address.clone(),
-            target_port: target.port,
-            method: method.clone(),
-            url: url.clone(),
-            headers: filtered_headers.clone(),
-            body: body.clone(),
-            class,
-            cancel,
-            guards,
-        }));
+        let url = build_target_url(&target.base_url(), rest, query);
+        tracing::debug!(
+            service = %service,
+            target = %target.base_url(),
+            chain = ?plan.chain(),
+            class = ?class,
+            attempt = attempt,
+            "proxying request"
+        );
 
-        match handle.await {
-            Ok(Ok(resp)) => return Ok(resp),
-            Ok(Err(TransportError::Establishment(reason))) if transport.is_h3() => {
-                // 仅 h3 连接建立期失败回退链内下一传输（§4.3.3；negcache 已在传输侧落）
-                tracing::warn!(
-                    transport = transport.as_str(),
-                    target = %target.base_url(),
-                    reason = %reason,
-                    "h3 establishment failed, falling back to next transport"
-                );
+        let mut attempt_outcome = AttemptOutcome::TransportUnavailable("guard");
+        for transport in plan.chain().iter().copied() {
+            let proto = transport.as_str();
+            let Some(tguard) = plugins.acquire_inflight(proto) else {
                 continue;
+            };
+            attempt_outcome = AttemptOutcome::TransportUnavailable(proto);
+            let mut guards: Vec<InflightGuard> =
+                app_guards.iter().map(InflightGuard::fork).collect();
+            guards.push(tguard);
+            guards.push(inst_guard.fork());
+            let cancel = plugins.cancel_receiver(proto);
+
+            let handle = tokio::spawn(
+                dispatch_send(DispatchParams {
+                    rt: Arc::clone(&rt),
+                    transport,
+                    target_host: target.address.clone(),
+                    target_port: target.port,
+                    method: method.clone(),
+                    url: url.clone(),
+                    headers: filtered_headers.clone(),
+                    body: body.clone(),
+                    class,
+                    request_deadline: (class == RequestClass::Normal).then_some(request_deadline),
+                    cancel,
+                    guards,
+                })
+                .instrument(tracing::Span::current()),
+            );
+
+            match handle.await {
+                Ok(Ok(resp)) => {
+                    attempt_outcome = AttemptOutcome::Response(resp, proto);
+                    break;
+                }
+                Ok(Err(TransportError::Establishment(reason))) if transport.is_h3() => {
+                    // 仅 h3 连接建立期失败回退链内下一传输（§4.3.3；negcache 已在传输侧落）
+                    tracing::warn!(
+                        transport = proto,
+                        target = %target.base_url(),
+                        reason = %reason,
+                        "h3 establishment failed, falling back to next transport"
+                    );
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    attempt_outcome = AttemptOutcome::UpstreamError(e.to_string(), proto);
+                    break;
+                }
+                // 任务边界 panic 隔离（§4.10.1）：传输插件置 Failed + 本请求 plugin_failed，
+                // 进程不退出，核心转发与其他协议不受影响（AC-10 前半）
+                Err(join_err) if join_err.is_panic() => {
+                    let reason = format!("传输 {proto} 转发任务 panic：{join_err}");
+                    tracing::error!(transport = proto, reason = %reason, "plugin_failed");
+                    plugins.mark_failed(proto, reason.clone());
+                    attempt_outcome = AttemptOutcome::PluginFailed(reason, proto);
+                    break;
+                }
+                Err(_) => {
+                    attempt_outcome = AttemptOutcome::UpstreamError(
+                        format!("传输 {proto} 转发任务被取消"),
+                        proto,
+                    );
+                    break;
+                }
             }
-            Ok(Err(e)) => {
-                return Err(ProxyError::Upstream(e.to_string()));
+        }
+        // 本轮局部实例 guard 在此释放；若本次尝试返回响应，响应流已持有 fork 句柄直至流结束
+        drop(inst_guard);
+
+        match attempt_outcome {
+            AttemptOutcome::Response(resp, proto) => {
+                let status = resp.status();
+                if status.is_server_error() {
+                    if (502..=504).contains(&status.as_u16()) {
+                        sp.record_outlier_failure(target.instance_id);
+                    }
+                    let remaining = request_deadline.saturating_duration_since(Instant::now());
+                    let can_retry = sp.retry_policy.as_ref().is_some_and(|retry| {
+                        retry.is_retryable_status(status.as_u16())
+                            && retry.is_eligible(class, method, attempt, remaining)
+                            && has_other_candidate(
+                                &rt.mesh.discovery,
+                                service,
+                                &excluded,
+                                target.instance_id,
+                            )
+                            && retry.try_consume_budget()
+                    });
+                    if can_retry {
+                        tracing::debug!(
+                            service = %service,
+                            instance_id = %target.instance_id,
+                            status = status.as_u16(),
+                            attempt = attempt,
+                            "retrying request on another instance after server error"
+                        );
+                        excluded.insert(target.instance_id);
+                        last_response = Some((resp, proto));
+                        last_error = None;
+                        continue;
+                    }
+                    cb_permit.record_outcome(CbOutcome::Failure);
+                    return Ok((crate::stream::attach_lease(resp, lease), proto));
+                }
+
+                sp.record_outlier_success(target.instance_id);
+                cb_permit.record_outcome(CbOutcome::Success);
+                return Ok((crate::stream::attach_lease(resp, lease), proto));
             }
-            // 任务边界 panic 隔离（§4.10.1）：传输插件置 Failed + 本请求 plugin_failed，
-            // 进程不退出，核心转发与其他协议不受影响（AC-10 前半）
-            Err(join_err) if join_err.is_panic() => {
-                let reason = format!("传输 {} 转发任务 panic：{join_err}", transport.as_str());
-                tracing::error!(transport = transport.as_str(), reason = %reason, "plugin_failed");
-                plugins.mark_failed(transport.as_str(), reason.clone());
-                return Err(ProxyError::PluginFailed(reason));
+            AttemptOutcome::UpstreamError(err_msg, proto) => {
+                sp.record_outlier_failure(target.instance_id);
+                let remaining = request_deadline.saturating_duration_since(Instant::now());
+                let can_retry = sp.retry_policy.as_ref().is_some_and(|retry| {
+                    retry.is_eligible(class, method, attempt, remaining)
+                        && has_other_candidate(
+                            &rt.mesh.discovery,
+                            service,
+                            &excluded,
+                            target.instance_id,
+                        )
+                        && retry.try_consume_budget()
+                });
+                if can_retry {
+                    tracing::debug!(
+                        service = %service,
+                        instance_id = %target.instance_id,
+                        error = %err_msg,
+                        attempt = attempt,
+                        "retrying request on another instance after upstream error"
+                    );
+                    excluded.insert(target.instance_id);
+                    last_error = Some((err_msg, proto));
+                    last_response = None;
+                    continue;
+                }
+                cb_permit.record_outcome(CbOutcome::Failure);
+                return Err((ProxyError::Upstream(err_msg), proto));
             }
-            Err(_) => {
-                return Err(ProxyError::Upstream(format!(
-                    "传输 {} 转发任务被取消",
-                    transport.as_str()
-                )));
+            AttemptOutcome::PluginFailed(reason, proto) => {
+                cb_permit.cancel();
+                return Err((ProxyError::PluginFailed(reason), proto));
+            }
+            AttemptOutcome::TransportUnavailable(proto) => {
+                cb_permit.cancel();
+                return Err((
+                    ProxyError::TransportUnavailable(format!(
+                        "服务 '{service}' 出站链内无可用传输（h3 建立失败且无其余传输）"
+                    )),
+                    proto,
+                ));
             }
         }
     }
-    Err(ProxyError::TransportUnavailable(format!(
-        "服务 '{service}' 出站链内无可用传输（h3 建立失败且无其余传输）"
-    )))
+
+    cb_permit.record_outcome(CbOutcome::Failure);
+    if let Some((resp, proto)) = last_response {
+        return Ok((crate::stream::attach_lease(resp, lease), proto));
+    }
+    if let Some((err_msg, proto)) = last_error {
+        return Err((ProxyError::Upstream(err_msg), proto));
+    }
+    Err((ProxyError::NoInstance(service.to_string()), "protection"))
+}
+
+/// 单实例出站尝试的内部归结形态（携带实际传输协议名用于低基数指标标签）。
+enum AttemptOutcome {
+    Response(Response, &'static str),
+    UpstreamError(String, &'static str),
+    PluginFailed(String, &'static str),
+    TransportUnavailable(&'static str),
+}
+
+/// 检查快照中是否还存在除 `excluded` 与 `current_id` 之外的其他候选实例，
+/// 避免仅剩 0 个替代实例时误消耗重试预算。
+fn has_other_candidate(
+    discovery: &crate::discovery::Discovery,
+    service: &str,
+    excluded: &HashSet<Uuid>,
+    current_id: Uuid,
+) -> bool {
+    let snap = discovery.snapshot();
+    snap.services.get(service).is_some_and(|eps| {
+        eps.iter()
+            .any(|e| e.instance_id != current_id && !excluded.contains(&e.instance_id))
+    })
 }
 
 /// 单次传输尝试的入参包（tokio::spawn 任务边界要求 'static）。
@@ -341,6 +742,8 @@ struct DispatchParams {
     headers: HeaderMap,
     body: Bytes,
     class: RequestClass,
+    /// Normal 分类请求的全局总截止时刻（含跨实例重试，TC-4.5）；Streaming 为 None
+    request_deadline: Option<std::time::Instant>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     guards: Vec<InflightGuard>,
 }
@@ -357,6 +760,7 @@ async fn dispatch_send(params: DispatchParams) -> Result<Response, TransportErro
         headers,
         body,
         class,
+        request_deadline,
         cancel,
         guards,
     } = params;
@@ -370,10 +774,10 @@ async fn dispatch_send(params: DispatchParams) -> Result<Response, TransportErro
                 RequestClass::Streaming => rt.http_stream.clone(),
             };
             let idle = match class {
-                RequestClass::Normal => None, // client 级总超时已封顶
+                RequestClass::Normal => request_deadline.map(FlowLimit::Deadline),
                 RequestClass::Streaming => Some(FlowLimit::Idle(rt.stream_idle_timeout)),
             };
-            crate::plugins::h1::send(crate::plugins::h1::H1SendParams {
+            let send_fut = crate::plugins::h1::send(crate::plugins::h1::H1SendParams {
                 client,
                 method,
                 url,
@@ -382,8 +786,24 @@ async fn dispatch_send(params: DispatchParams) -> Result<Response, TransportErro
                 idle,
                 cancel,
                 guards,
-            })
-            .await
+            });
+            match request_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(TransportError::Send(
+                            "h1 request deadline exceeded".to_string(),
+                        ));
+                    }
+                    match tokio::time::timeout(remaining, send_fut).await {
+                        Ok(res) => res,
+                        Err(_elapsed) => Err(TransportError::Send(
+                            "h1 request deadline exceeded".to_string(),
+                        )),
+                    }
+                }
+                None => send_fut.await,
+            }
         }
         Transport::H2 => {
             let plugin = rt
@@ -402,14 +822,8 @@ async fn dispatch_send(params: DispatchParams) -> Result<Response, TransportErro
                     TransportError::Send("h2 出站 client 未构建（插件状态异常）".to_string())
                 })?
                 .clone();
-            let deadline = match class {
-                RequestClass::Normal => Some(std::time::Instant::now() + rt.request_timeout),
-                RequestClass::Streaming => None,
-            };
             let idle = match class {
-                RequestClass::Normal => Some(FlowLimit::Deadline(
-                    std::time::Instant::now() + rt.request_timeout,
-                )),
+                RequestClass::Normal => request_deadline.map(FlowLimit::Deadline),
                 RequestClass::Streaming => Some(FlowLimit::Idle(rt.stream_idle_timeout)),
             };
             crate::plugins::h2::send(crate::plugins::h2::H2SendParams {
@@ -418,7 +832,7 @@ async fn dispatch_send(params: DispatchParams) -> Result<Response, TransportErro
                 url,
                 headers,
                 body,
-                deadline,
+                deadline: request_deadline,
                 idle,
                 cancel,
                 guards,
@@ -443,26 +857,33 @@ async fn dispatch_send(params: DispatchParams) -> Result<Response, TransportErro
                     TransportError::Establishment("h3 endpoint 未构建（插件状态异常）".to_string())
                 })?
                 .clone();
+            let handshake_timeout = match request_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(TransportError::Send(
+                            "h3 request deadline exceeded".to_string(),
+                        ));
+                    }
+                    h3.handshake_timeout().min(remaining)
+                }
+                None => h3.handshake_timeout(),
+            };
             let idle = match class {
-                RequestClass::Normal => Some(FlowLimit::Deadline(
-                    std::time::Instant::now() + rt.request_timeout,
-                )),
+                RequestClass::Normal => request_deadline.map(FlowLimit::Deadline),
                 RequestClass::Streaming => Some(FlowLimit::Idle(rt.stream_idle_timeout)),
             };
             crate::plugins::h3::send(crate::plugins::h3::H3SendParams {
                 endpoint,
                 negcache: h3.negcache_handle(),
-                handshake_timeout: h3.handshake_timeout(),
+                handshake_timeout,
                 host: target_host,
                 port: target_port,
                 method,
                 url,
                 headers,
                 body,
-                head_deadline: match class {
-                    RequestClass::Normal => Some(std::time::Instant::now() + rt.request_timeout),
-                    RequestClass::Streaming => None,
-                },
+                head_deadline: request_deadline,
                 idle,
                 cancel,
                 guards,
@@ -475,8 +896,7 @@ async fn dispatch_send(params: DispatchParams) -> Result<Response, TransportErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::{builtin_factories, OutboundPlan, PluginRegistry};
-    use axum::http::HeaderValue;
+    use crate::plugins::{builtin_factories, PluginRegistry};
 
     #[test]
     fn probe_trigger_requires_exact_value_one() {
@@ -611,6 +1031,25 @@ mod tests {
             503
         );
         assert_eq!(error_code_of(ProxyError::PluginFailed("p".into())), 503);
+        let rl_resp = ProxyError::RateLimited {
+            service: "s".into(),
+            retry_after_secs: 3,
+        }
+        .into_response();
+        assert_eq!(rl_resp.status().as_u16(), 429);
+        assert_eq!(
+            rl_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("3")
+        );
+        assert_eq!(
+            error_code_of(ProxyError::CircuitOpen {
+                service: "s".into()
+            }),
+            503
+        );
     }
 
     #[tokio::test]
@@ -627,6 +1066,19 @@ mod tests {
                 "transport_unavailable",
             ),
             (ProxyError::PluginFailed("h2".into()), "plugin_failed"),
+            (
+                ProxyError::RateLimited {
+                    service: "svc".into(),
+                    retry_after_secs: 2,
+                },
+                "rate_limited",
+            ),
+            (
+                ProxyError::CircuitOpen {
+                    service: "svc".into(),
+                },
+                "circuit_open",
+            ),
         ] {
             let resp = err.into_response();
             let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)

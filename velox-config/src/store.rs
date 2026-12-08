@@ -22,6 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +54,14 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
 }
 
+/// 存储层可观测性累计统计快照（供 `/metrics` 动态采集）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreMetricsStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub db_errors: u64,
+}
+
 pub struct Store {
     /// SQLite 连接：唯一真相。`Mutex` 让非 `Sync` 的 Connection 可跨线程
     /// 共享；所有访问都经由 [`Store::with_conn`]（spawn_blocking + 锁中毒
@@ -60,6 +69,12 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     /// namespace 快照读缓存（cache-aside），写路径提交后主动驱逐
     cache: NamespaceCache,
+    /// 读缓存命中累计次数
+    cache_hits: AtomicU64,
+    /// 读缓存未命中（回源 SQLite）累计次数
+    cache_misses: AtomicU64,
+    /// SQLite / IO 存储错误累计次数
+    db_errors: AtomicU64,
 }
 
 /// namespace 同时用作表的主键与旧格式文件名，必须限制字符集（防路径注入）
@@ -180,7 +195,19 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             cache: NamespaceCache::new(cache_ttl),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            db_errors: AtomicU64::new(0),
         })
+    }
+
+    /// 返回缓存命中/未命中与存储错误的只读累计快照（供 `/metrics` 动态采集）。
+    pub fn metrics_stats(&self) -> StoreMetricsStats {
+        StoreMetricsStats {
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            db_errors: self.db_errors.load(Ordering::Relaxed),
+        }
     }
 
     /// 所有 DB 访问的唯一入口：克隆连接的 Arc → `spawn_blocking`（SQLite
@@ -202,8 +229,16 @@ impl Store {
             f(&mut guard)
         })
         .await
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        executed
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())));
+
+        let result = match executed {
+            Ok(inner) => inner,
+            Err(err) => Err(err),
+        };
+        if matches!(result, Err(StoreError::Sqlite(_) | StoreError::Io(_))) {
+            self.db_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     /// 写入（单行 upsert）。序列化在当前线程完成（纯 CPU、数据量小），
@@ -247,6 +282,7 @@ impl Store {
     /// namespace 回源；namespace 或 key 不存在报 [`StoreError::NotFound`]。
     pub async fn get(&self, namespace: &str, key: &str) -> Result<Value, StoreError> {
         if let Some(value) = self.cache.get_key(namespace, key) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(value);
         }
         let snapshot = self.load_namespace(namespace).await?;
@@ -305,8 +341,10 @@ impl Store {
     /// 本次请求仍返回刚从 DB 读到的数据（不额外报错）。
     async fn load_namespace(&self, namespace: &str) -> Result<Option<NamespaceData>, StoreError> {
         if let Some(snapshot) = self.cache.get(namespace) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(snapshot));
         }
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
         let generation = self.cache.read_generation();
         let ns = namespace.to_string();
         let snapshot = self
@@ -524,5 +562,36 @@ mod tests {
             store.get("svc-w", "k").await,
             Err(StoreError::NotFound { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn metrics_stats_tracks_cache_hits_misses_and_db_errors() {
+        let dir = temp_data_dir();
+        let store = Store::open(&dir, TEST_TTL).unwrap();
+        assert_eq!(store.metrics_stats(), StoreMetricsStats::default());
+
+        store.put("svc-m", "k1", json!("v1")).await.unwrap();
+        // 首读未命中并回填缓存
+        assert_eq!(store.get("svc-m", "k1").await.unwrap(), json!("v1"));
+        assert_eq!(store.metrics_stats().cache_misses, 1);
+        assert_eq!(store.metrics_stats().cache_hits, 0);
+
+        // 二次读与整表读均命中缓存
+        assert_eq!(store.get("svc-m", "k1").await.unwrap(), json!("v1"));
+        assert!(store.list("svc-m").await.unwrap().is_some());
+        assert_eq!(store.metrics_stats().cache_misses, 1);
+        assert_eq!(store.metrics_stats().cache_hits, 2);
+
+        // 删除表触发 SQLite 错误并统计 db_errors
+        {
+            let conn = Connection::open(dir.join(DB_FILE_NAME)).unwrap();
+            conn.execute("DROP TABLE config", []).unwrap();
+        }
+        assert!(matches!(
+            store.list_namespaces().await,
+            Err(StoreError::Sqlite(_))
+        ));
+        assert_eq!(store.metrics_stats().db_errors, 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

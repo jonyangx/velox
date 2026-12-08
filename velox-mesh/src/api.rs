@@ -21,24 +21,44 @@ pub fn inbound_router(state: Arc<MeshState>) -> Router {
 }
 
 /// 数据面路由（插件化形态，002）：serve.rs 逐连接协商 + 管理面共用。
+/// 严禁在数据面暴露 `/metrics`（006 仅限管理面 `:8101/metrics`）。
 pub fn plugin_inbound_router(rt: Arc<MeshRuntime>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/proxy/{service}", any(proxy::proxy_root))
         .route("/proxy/{service}/{*rest}", any(proxy::proxy_rest))
         .with_state(rt)
+        .layer(axum::middleware::from_fn(mesh_trace_middleware))
 }
 
-/// 管理面路由：运维查询与插件启停（002），仅绑定本机地址。
+/// 管理面路由：运维查询、插件启停（002）、保护态势观测/复位（005）与 Prometheus `/metrics`（006），仅绑定本机地址。
 pub fn admin_router(rt: Arc<MeshRuntime>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics_handler))
         .route("/api/v1/mesh/routes", get(routes))
         .route("/api/v1/mesh/status", get(status))
         .route("/api/v1/mesh/plugins", get(plugins))
         .route("/api/v1/mesh/plugins/{name}/enable", post(plugin_enable))
         .route("/api/v1/mesh/plugins/{name}/disable", post(plugin_disable))
+        .route("/api/v1/mesh/protection", get(protection_status))
+        .route(
+            "/api/v1/mesh/protection/{service}/reset",
+            post(protection_reset),
+        )
         .with_state(rt)
+        .layer(axum::middleware::from_fn(mesh_trace_middleware))
+}
+
+async fn mesh_trace_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    velox_common::trace::trace_middleware("velox-mesh", req, next).await
+}
+
+async fn metrics_handler(State(rt): State<Arc<MeshRuntime>>) -> axum::response::Response {
+    rt.metrics.http_response()
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -55,6 +75,7 @@ async fn routes(State(rt): State<Arc<MeshRuntime>>) -> Json<serde_json::Value> {
 
 async fn status(State(rt): State<Arc<MeshRuntime>>) -> Json<serde_json::Value> {
     let snapshot = rt.mesh.discovery.snapshot();
+    let ws = rt.mesh.discovery.watch_status();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": rt.mesh.started_at.elapsed().as_secs(),
@@ -62,7 +83,25 @@ async fn status(State(rt): State<Arc<MeshRuntime>>) -> Json<serde_json::Value> {
         "snapshot_age_secs": snapshot.age_secs(),
         "service_count": snapshot.service_count(),
         "instance_count": snapshot.instance_count(),
+        "discovery_mode": ws.discovery_mode,
+        "watch_state": ws.state.as_str(),
+        "watch_index": ws.index,
     }))
+}
+
+/// 保护态势全量快照（005 FR-8）：默认 LB 策略与各服务限流/熔断/重试/异常摘除状态。
+async fn protection_status(
+    State(rt): State<Arc<MeshRuntime>>,
+) -> Json<crate::protection::ProtectionSnapshotView> {
+    Json(rt.protection.snapshot_view())
+}
+
+/// 保护状态人工复位逃生门（005 FR-8）：将目标服务熔断置回 Closed 并清空异常摘除表（幂等）。
+async fn protection_reset(
+    State(rt): State<Arc<MeshRuntime>>,
+    Path(service): Path<String>,
+) -> Json<crate::protection::ResetResult> {
+    Json(rt.protection.reset_service(&service))
 }
 
 /// 插件清单（FR-12/AC-1/AC-12）：已注册插件与状态（含未启用者），字段全 snake_case。

@@ -9,7 +9,7 @@
 //! `(version, 快照)`，杜绝「版本新、快照旧」错配（架构不变量 1）。
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -67,6 +67,15 @@ pub struct RestoreStats {
     pub dropped_expired: usize,
 }
 
+/// 只读指标摘要（供 Prometheus 动态 Collector 在抓取瞬间按需读取）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegistryMetricsStats {
+    pub services: usize,
+    pub healthy_instances: usize,
+    pub unhealthy_instances: usize,
+    pub expired_swept_total: u64,
+}
+
 /// 注册表：service 名 → 实例集合 + 版本号 + 脏标记 + 变更广播。
 pub struct Registry {
     state: RwLock<RegistryState>,
@@ -77,6 +86,8 @@ pub struct Registry {
     dirty: AtomicBool,
     /// 变更广播：send(version) 非阻塞，写锁内调用安全；无接收者时错误忽略
     change_tx: tokio::sync::watch::Sender<u64>,
+    /// 累计被 `sweep_expired()` 剔除的过期实例数
+    expired_swept_total: AtomicU64,
 }
 
 /// 当前系统时间的 epoch 秒（恢复判定与快照时间戳共用）。
@@ -98,6 +109,7 @@ impl Registry {
             ttl,
             dirty: AtomicBool::new(false),
             change_tx,
+            expired_swept_total: AtomicU64::new(0),
         }
     }
 
@@ -278,6 +290,8 @@ impl Registry {
             !instances.is_empty()
         });
         if removed > 0 {
+            self.expired_swept_total
+                .fetch_add(removed as u64, Ordering::Relaxed);
             self.record_change(&mut state.version);
         }
         removed
@@ -390,6 +404,32 @@ impl Registry {
     /// 下个周期也会重试（TC-05b/TC-17）。
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// 只读指标摘要：一次短读锁统计服务数与健康/不健康实例数，绝不跨 `.await`。
+    pub fn metrics_stats(&self) -> RegistryMetricsStats {
+        let (services, healthy_instances, unhealthy_instances) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let services = state.services.len();
+            let mut healthy = 0usize;
+            let mut unhealthy = 0usize;
+            for instances in state.services.values() {
+                for inst in instances.values() {
+                    if inst.last_heartbeat.elapsed() <= self.ttl {
+                        healthy += 1;
+                    } else {
+                        unhealthy += 1;
+                    }
+                }
+            }
+            (services, healthy, unhealthy)
+        };
+        RegistryMetricsStats {
+            services,
+            healthy_instances,
+            unhealthy_instances,
+            expired_swept_total: self.expired_swept_total.load(Ordering::Relaxed),
+        }
     }
 
     fn view(service: &str, id: Uuid, inst: &Instance, ttl: Duration) -> InstanceView {
@@ -675,5 +715,33 @@ mod tests {
         reg.register("svc", "1.1.1.1".into(), 1, HashMap::new());
         assert!(rx.has_changed().unwrap(), "mutation 后通道有新值");
         assert_eq!(*rx.borrow_and_update(), 1);
+    }
+
+    /// metrics_stats 统计服务数、健康/不健康实例数与累计过期剔除数。
+    #[test]
+    fn metrics_stats_tracks_health_and_swept_total() {
+        let reg = Registry::new(Duration::from_millis(30));
+        assert_eq!(reg.metrics_stats(), RegistryMetricsStats::default());
+
+        reg.register("svc-a", "10.0.0.1".into(), 9001, HashMap::new());
+        reg.register("svc-a", "10.0.0.2".into(), 9002, HashMap::new());
+        let before = reg.metrics_stats();
+        assert_eq!(before.services, 1);
+        assert_eq!(before.healthy_instances, 2);
+        assert_eq!(before.unhealthy_instances, 0);
+        assert_eq!(before.expired_swept_total, 0);
+
+        sleep(Duration::from_millis(50));
+        let expired = reg.metrics_stats();
+        assert_eq!(expired.services, 1);
+        assert_eq!(expired.healthy_instances, 0);
+        assert_eq!(expired.unhealthy_instances, 2);
+
+        assert_eq!(reg.sweep_expired(), 2);
+        let after = reg.metrics_stats();
+        assert_eq!(after.services, 0);
+        assert_eq!(after.healthy_instances, 0);
+        assert_eq!(after.unhealthy_instances, 0);
+        assert_eq!(after.expired_swept_total, 2);
     }
 }

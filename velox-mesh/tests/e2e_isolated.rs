@@ -21,6 +21,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+use tracing::instrument::WithSubscriber;
 use velox_common::test_support::mocks::{
     MockConfigServer, MockInstance, MockRegistryServer, MockUpstreamServer,
 };
@@ -28,8 +29,9 @@ use velox_common::test_support::{
     capture_logs_async, init_test_tracing, pick_free_port, ChildGuard, TempDirGuard,
 };
 use velox_mesh::api;
-use velox_mesh::config::PluginsConfig;
-use velox_mesh::discovery::{self, Discovery};
+use velox_mesh::config::{DiscoveryMode, LoadBalancerStrategy, PluginsConfig, ProtectionConfig};
+use velox_mesh::discovery::{self, Discovery, WatchOptions};
+use velox_mesh::protection::ProtectionManager;
 use velox_mesh::proxy::PROBE_LOG_KEYWORD;
 use velox_mesh::{serve, MeshRuntime, MeshState};
 
@@ -855,5 +857,690 @@ async fn m6_subprocess_with_mock_registry_fail_fast_and_graceful_shutdown() {
     assert!(
         exited.success(),
         "velox-mesh 收到 SIGINT 应以 0 码优雅退出：{exited:?}"
+    );
+}
+
+// ============================================================================
+// 005-mesh-resilience-watch 隔离 E2E 扩展（M7–M9）
+// ============================================================================
+
+enum DiscoveryDriver {
+    Watch(WatchOptions),
+    Poll(Duration),
+}
+
+/// 在进程内真端口（`127.0.0.1:0`）装配带 Watch/Poll 发现与保护配置的 `velox-mesh`。
+async fn spawn_in_process_mesh_with_resilience(
+    registry_endpoint: &str,
+    driver: DiscoveryDriver,
+    lb_strategy: LoadBalancerStrategy,
+) -> InProcessMesh {
+    let control_http = Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let proxy_http = Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let discovery = Arc::new(Discovery::new(registry_endpoint.to_string(), control_http));
+    match driver {
+        DiscoveryDriver::Watch(_) => discovery.set_discovery_mode(DiscoveryMode::Watch),
+        DiscoveryDriver::Poll(_) => discovery.set_discovery_mode(DiscoveryMode::Poll),
+    }
+    let _ = discovery.refresh().await;
+
+    let state = Arc::new(MeshState {
+        discovery: Arc::clone(&discovery),
+        http: proxy_http,
+        started_at: Instant::now(),
+    });
+    let protection = Arc::new(ProtectionManager::new(
+        ProtectionConfig::default(),
+        lb_strategy,
+    ));
+    let rt = MeshRuntime::assemble_with_protection(
+        Arc::clone(&state),
+        &PluginsConfig::default(),
+        protection,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .expect("MeshRuntime::assemble_with_protection 失败");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    rt.plugins.attach_shutdown(shutdown_rx.clone());
+
+    match driver {
+        DiscoveryDriver::Watch(opts) => {
+            let watch_http = Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(5))
+                .no_proxy()
+                .build()
+                .unwrap();
+            let d = Arc::clone(&discovery);
+            let sd = shutdown_rx.clone();
+            tokio::spawn(discovery::run_watcher(d, watch_http, opts, sd).with_current_subscriber());
+        }
+        DiscoveryDriver::Poll(interval) => {
+            let d = Arc::clone(&discovery);
+            let sd = shutdown_rx.clone();
+            tokio::spawn(discovery::run_poller(d, interval, sd).with_current_subscriber());
+        }
+    }
+
+    let inbound_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inbound_addr = inbound_listener.local_addr().unwrap();
+    let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+
+    {
+        let rt_in = Arc::clone(&rt);
+        let sd_in = shutdown_rx.clone();
+        tokio::spawn(async move {
+            serve::serve_inbound(inbound_listener, rt_in, sd_in).await;
+        });
+    }
+    {
+        let admin_app = api::admin_router(Arc::clone(&rt));
+        let mut sd_ad = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(admin_listener, admin_app)
+                .with_graceful_shutdown(async move {
+                    let _ = sd_ad.changed().await;
+                })
+                .await;
+        });
+    }
+
+    InProcessMesh {
+        inbound_url: format!("http://{inbound_addr}"),
+        admin_url: format!("http://{admin_addr}"),
+        rt,
+        shutdown_tx,
+    }
+}
+
+// ============================================================================
+// M7：Watch 毫秒推送切流 + healthy=false 过滤 + 超时空转 + 断连降级与重连追平
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m7_watch_push_healthy_filter_idle_and_degrade_recovery() {
+    init_test_tracing();
+    let mock_reg = MockRegistryServer::start().await;
+    let up_v1 = MockUpstreamServer::start("V1").await;
+    let up_v2 = MockUpstreamServer::start("V2").await;
+    let up_a = MockUpstreamServer::start("A").await;
+    let up_b = MockUpstreamServer::start("B").await;
+
+    mock_reg.control().set_service_instances(
+        "watch-svc",
+        vec![MockInstance::healthy(
+            "watch-svc",
+            up_v1.address(),
+            up_v1.port(),
+        )],
+    );
+
+    let ((), logs) = capture_logs_async(async {
+        let opts = WatchOptions {
+            timeout: Duration::from_secs(1),
+            backoff_base: Duration::from_millis(50),
+            backoff_max: Duration::from_millis(200),
+        };
+        let mesh = spawn_in_process_mesh_with_resilience(
+            mock_reg.base_url(),
+            DiscoveryDriver::Watch(opts),
+            LoadBalancerStrategy::RoundRobin,
+        )
+        .await;
+        let client = http_client();
+
+        // 等待首次 Watch 建连并同步初始快照
+        let connect_deadline = Instant::now() + Duration::from_secs(2);
+        let mut idx1 = None;
+        while Instant::now() < connect_deadline {
+            let st: Value = client
+                .get(format!("{}/api/v1/mesh/status", mesh.admin_url))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["discovery_mode"] == "watch"
+                && st["watch_state"] == "connected"
+                && st["watch_index"].is_u64()
+            {
+                idx1 = st["watch_index"].as_u64();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let idx1 = idx1.expect("Watch 应在 2s 内进入 connected 状态");
+
+        // 初态转发命中 V1
+        let r1: Value = client
+            .get(format!("{}/proxy/watch-svc/ping", mesh.inbound_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1["tag"], "V1");
+
+        // TC-6.1 毫秒切流：MockRegistry 切为 V2，500ms 内完成切流且 watch_index 递增
+        mock_reg.control().set_service_instances(
+            "watch-svc",
+            vec![MockInstance::healthy(
+                "watch-svc",
+                up_v2.address(),
+                up_v2.port(),
+            )],
+        );
+        let switch_deadline = Instant::now() + Duration::from_millis(500);
+        let mut switched = false;
+        while Instant::now() < switch_deadline {
+            let r: Value = client
+                .get(format!("{}/proxy/watch-svc/ping", mesh.inbound_url))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if r["tag"] == "V2" {
+                switched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(switched, "Watch 应在 500ms 内感知变更并切流到 V2");
+
+        let st_after_switch: Value = client
+            .get(format!("{}/api/v1/mesh/status", mesh.admin_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_after_switch["discovery_mode"], "watch");
+        assert_eq!(st_after_switch["watch_state"], "connected");
+        let idx2 = st_after_switch["watch_index"]
+            .as_u64()
+            .expect("watch_index 应存在");
+        assert!(
+            idx2 > idx1,
+            "切流后 watch_index 应递增：idx1={idx1}, idx2={idx2}"
+        );
+
+        // TC-6.2 过滤 healthy=false：同服务推送 A(healthy=true) 与 B(healthy=false)
+        let inst_a = MockInstance::healthy("watch-svc", up_a.address(), up_a.port());
+        let mut inst_b = MockInstance::healthy("watch-svc", up_b.address(), up_b.port());
+        inst_b.healthy = false;
+        mock_reg
+            .control()
+            .set_service_instances("watch-svc", vec![inst_a.clone(), inst_b]);
+
+        let filter_deadline = Instant::now() + Duration::from_secs(1);
+        let mut idx3 = None;
+        while Instant::now() < filter_deadline {
+            let st: Value = client
+                .get(format!("{}/api/v1/mesh/status", mesh.admin_url))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(cur) = st["watch_index"].as_u64() {
+                if cur > idx2 {
+                    idx3 = Some(cur);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let idx3 = idx3.expect("Watch 应在 1s 内同步含不健康实例的快照");
+
+        for i in 0..6 {
+            let r: Value = client
+                .get(format!("{}/proxy/watch-svc/filter?n={i}", mesh.inbound_url))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(r["tag"], "A", "healthy=false 实例不得被转发命中");
+        }
+        assert_eq!(
+            up_b.control().request_count(),
+            0,
+            "healthy=false 上游 B 请求计数应恒为 0"
+        );
+
+        let routes: Value = client
+            .get(format!("{}/api/v1/mesh/routes", mesh.admin_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let watch_routes = routes["services"]["watch-svc"].as_array().unwrap();
+        assert_eq!(watch_routes.len(), 1, "/routes 应仅列健康实例 A");
+        assert_eq!(watch_routes[0]["instance_id"], inst_a.id);
+        assert_eq!(watch_routes[0]["port"], up_a.port());
+
+        // TC-6.3 超时空转：无变更等待 1.5s（至少经历 1 次 timeout_secs=1 空转 200）
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let st_idle: Value = client
+            .get(format!("{}/api/v1/mesh/status", mesh.admin_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_idle["discovery_mode"], "watch");
+        assert_eq!(
+            st_idle["watch_state"], "connected",
+            "超时空转后 watch_state 应仍为 connected"
+        );
+        assert_eq!(st_idle["watch_index"], idx3);
+        let idle_resp: Value = client
+            .get(format!("{}/proxy/watch-svc/idle", mesh.inbound_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(idle_resp["tag"], "A", "超时空转期间转发应零中断");
+
+        // TC-6.4 断连降级与重连追平：注入 503 → degraded + WARN + 最后快照可用 → 恢复追平 V2
+        mock_reg.control().set_unavailable(true);
+        let degrade_deadline = Instant::now() + Duration::from_secs(3);
+        let mut degraded = false;
+        while Instant::now() < degrade_deadline {
+            let st: Value = client
+                .get(format!("{}/api/v1/mesh/status", mesh.admin_url))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["watch_state"] == "degraded" {
+                degraded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(degraded, "MockRegistry 503 后 watch_state 应转为 degraded");
+
+        let degraded_resp: Value = client
+            .get(format!("{}/proxy/watch-svc/degraded", mesh.inbound_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            degraded_resp["tag"], "A",
+            "Watch 降级期间数据面应继续使用最后快照 A"
+        );
+
+        // 恢复并切流 V2 → 自动重连追平
+        mock_reg.control().set_service_instances(
+            "watch-svc",
+            vec![MockInstance::healthy(
+                "watch-svc",
+                up_v2.address(),
+                up_v2.port(),
+            )],
+        );
+        mock_reg.control().set_unavailable(false);
+
+        let recover_deadline = Instant::now() + Duration::from_secs(3);
+        let mut recovered = false;
+        while Instant::now() < recover_deadline {
+            let st: Value = client
+                .get(format!("{}/api/v1/mesh/status", mesh.admin_url))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["watch_state"] == "connected"
+                && st["watch_index"].as_u64().is_some_and(|i| i > idx3)
+            {
+                let r: Value = client
+                    .get(format!("{}/proxy/watch-svc/recovered", mesh.inbound_url))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if r["tag"] == "V2" {
+                    recovered = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            recovered,
+            "MockRegistry 恢复后 Watch 应自动重连追平 V2 且回到 connected"
+        );
+
+        let _ = mesh.shutdown_tx.send(true);
+    })
+    .await;
+
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("WARN") && l.contains("registry watch")),
+        "Watch 降级时内存日志应捕获 WARN：{logs:?}"
+    );
+}
+
+// ============================================================================
+// M8：discovery_mode=poll 逃生门与 metadata.weight 平滑加权轮询端到端
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m8_discovery_poll_escape_hatch_and_weighted_metadata() {
+    init_test_tracing();
+    let mock_reg = MockRegistryServer::start().await;
+    let up_heavy = MockUpstreamServer::start("W3").await;
+    let up_light = MockUpstreamServer::start("W1").await;
+    let up_next = MockUpstreamServer::start("POLL-V2").await;
+
+    let mut inst_heavy = MockInstance::healthy("wrr-svc", up_heavy.address(), up_heavy.port());
+    inst_heavy
+        .metadata
+        .insert("weight".to_string(), "3".to_string());
+    let mut inst_light = MockInstance::healthy("wrr-svc", up_light.address(), up_light.port());
+    inst_light
+        .metadata
+        .insert("weight".to_string(), "1".to_string());
+    mock_reg
+        .control()
+        .set_service_instances("wrr-svc", vec![inst_heavy, inst_light]);
+
+    let mesh = spawn_in_process_mesh_with_resilience(
+        mock_reg.base_url(),
+        DiscoveryDriver::Poll(Duration::from_millis(100)),
+        LoadBalancerStrategy::WeightedRoundRobin,
+    )
+    .await;
+    let client = http_client();
+
+    // 断言管理面状态为 poll 逃生门模式
+    let status: Value = client
+        .get(format!("{}/api/v1/mesh/status", mesh.admin_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["discovery_mode"], "poll");
+    assert_eq!(status["watch_state"], "polling");
+
+    // 8 次转发按权重 3:1（6:2）平滑分发
+    let mut tags = Vec::with_capacity(8);
+    for i in 0..8 {
+        let resp: Value = client
+            .get(format!("{}/proxy/wrr-svc/req?i={i}", mesh.inbound_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tags.push(resp["tag"].as_str().unwrap().to_string());
+    }
+    let heavy_hits = tags.iter().filter(|t| t.as_str() == "W3").count();
+    let light_hits = tags.iter().filter(|t| t.as_str() == "W1").count();
+    assert_eq!(
+        (heavy_hits, light_hits),
+        (6, 2),
+        "8 次转发应按 6:2 权重分发，实际序列：{tags:?}"
+    );
+    assert!(
+        !tags.windows(6).any(|w| w.iter().all(|t| t == "W3")),
+        "Smooth WRR 不应连续 6 次全打在同一实例：{tags:?}"
+    );
+
+    // 验证 Poll 逃生门按周期路径动态刷新
+    mock_reg.control().set_service_instances(
+        "wrr-svc",
+        vec![MockInstance::healthy(
+            "wrr-svc",
+            up_next.address(),
+            up_next.port(),
+        )],
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut refreshed = false;
+    while Instant::now() < deadline {
+        let resp: Value = client
+            .get(format!("{}/proxy/wrr-svc/after-poll", mesh.inbound_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if resp["tag"] == "POLL-V2" {
+            refreshed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(refreshed, "Poll 模式应按周期刷新切流至 POLL-V2");
+
+    let status_after: Value = client
+        .get(format!("{}/api/v1/mesh/status", mesh.admin_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_after["discovery_mode"], "poll");
+    assert_eq!(status_after["watch_state"], "polling");
+}
+
+// ============================================================================
+// M9：005 配置 fail-fast 与挂起 Watch 长轮询下的 SIGINT 优雅关停（真实子进程）
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_subprocess_resilience_fail_fast_and_watch_graceful_shutdown() {
+    let bin = env!("CARGO_BIN_EXE_velox-mesh");
+    let dir = TempDirGuard::new("velox-mesh-e2e-m9").unwrap();
+
+    // ① fail-fast 用例 1：watch_timeout_secs=301 越界
+    let out_watch_timeout = Command::new(bin)
+        .env("VELOX_MESH__REGISTRY__WATCH_TIMEOUT_SECS", "301")
+        .env_remove("VELOX_MESH__LOG__LEVEL")
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("执行 velox-mesh 失败");
+    assert!(
+        !out_watch_timeout.status.success(),
+        "watch_timeout_secs=301 应启动 fail-fast"
+    );
+    let stderr_watch = String::from_utf8_lossy(&out_watch_timeout.stderr);
+    assert!(
+        stderr_watch.contains("watch_timeout_secs"),
+        "stderr 应包含 watch_timeout_secs：{stderr_watch}"
+    );
+
+    // ② fail-fast 用例 2：failure_rate_threshold=1.5 越界
+    let out_cb_threshold = Command::new(bin)
+        .env(
+            "VELOX_MESH__PROTECTION__DEFAULT__CIRCUIT_BREAKER__FAILURE_RATE_THRESHOLD",
+            "1.5",
+        )
+        .env_remove("VELOX_MESH__LOG__LEVEL")
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("执行 velox-mesh 失败");
+    assert!(
+        !out_cb_threshold.status.success(),
+        "failure_rate_threshold=1.5 应启动 fail-fast"
+    );
+    let stderr_cb = String::from_utf8_lossy(&out_cb_threshold.stderr);
+    assert!(
+        stderr_cb.contains("failure_rate_threshold"),
+        "stderr 应包含 failure_rate_threshold：{stderr_cb}"
+    );
+
+    // ③ fail-fast 用例 3：rate_limit.enabled=true 但未设 qps 与 max_concurrent
+    let out_rl = Command::new(bin)
+        .env(
+            "VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__ENABLED",
+            "true",
+        )
+        .env_remove("VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__QPS")
+        .env_remove("VELOX_MESH__PROTECTION__DEFAULT__RATE_LIMIT__MAX_CONCURRENT")
+        .env_remove("VELOX_MESH__LOG__LEVEL")
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("执行 velox-mesh 失败");
+    assert!(
+        !out_rl.status.success(),
+        "rate_limit.enabled=true 且 qps/max_concurrent 均为 0 应启动 fail-fast"
+    );
+
+    // ④ 挂起 Watch 优雅关停：默认 watch 模式 + watch_timeout_secs=30，SIGINT 后 3s 内退出码 0
+    let mock_reg = MockRegistryServer::start().await;
+    let mock_up = MockUpstreamServer::start("watch-subproc-upstream").await;
+    mock_reg.control().set_service_instances(
+        "watch-subproc-svc",
+        vec![MockInstance::healthy(
+            "watch-subproc-svc",
+            mock_up.address(),
+            mock_up.port(),
+        )],
+    );
+
+    let inbound_port = pick_free_port();
+    let admin_port = pick_free_port();
+    let log_dir = dir.path().join("logs");
+
+    let mut child = ChildGuard::new(
+        Command::new(bin)
+            .env(
+                "VELOX_MESH__SERVER__INBOUND_ADDR",
+                format!("127.0.0.1:{inbound_port}"),
+            )
+            .env(
+                "VELOX_MESH__SERVER__ADMIN_ADDR",
+                format!("127.0.0.1:{admin_port}"),
+            )
+            .env("VELOX_MESH__REGISTRY__ENDPOINT", mock_reg.base_url())
+            .env("VELOX_MESH__REGISTRY__WATCH_TIMEOUT_SECS", "30")
+            .env_remove("VELOX_MESH__REGISTRY__DISCOVERY_MODE")
+            .env("VELOX_MESH__LOG__DIR", &log_dir)
+            .env("VELOX_MESH__LOG__LEVEL", "warn")
+            .env_remove("RUST_LOG")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("启动 velox-mesh 失败"),
+    );
+
+    let client = http_client();
+    let inbound_base = format!("http://127.0.0.1:{inbound_port}");
+    let admin_base = format!("http://127.0.0.1:{admin_port}");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Ok(Some(st)) = child.try_wait() {
+            panic!("velox-mesh 子进程提前退出：{st}");
+        }
+        if let Ok(resp) = client
+            .get(format!("{admin_base}/api/v1/mesh/status"))
+            .send()
+            .await
+        {
+            if resp.status() == StatusCode::OK {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if v["discovery_mode"] == "watch" && v["watch_state"] == "connected" {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "velox-mesh 子进程应在超时前以 discovery_mode=watch、watch_state=connected 就绪"
+    );
+
+    // 转发命中 MockUpstreamServer
+    let proxied: Value = client
+        .get(format!("{inbound_base}/proxy/watch-subproc-svc/hello"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(proxied["tag"], "watch-subproc-upstream");
+
+    // 确认子进程已进入带 index 的 30s 长轮询挂起态
+    let park_deadline = Instant::now() + Duration::from_secs(2);
+    let mut parked = false;
+    while Instant::now() < park_deadline {
+        if mock_reg.control().recorded_requests().iter().any(|r| {
+            r.path == "/api/v1/registry/watch"
+                && r.query
+                    .as_deref()
+                    .is_some_and(|q| q.contains("index=") && q.contains("timeout_secs=30"))
+        }) {
+            parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(parked, "velox-mesh 应已进入 30s watch 长轮询挂起态");
+
+    // 释放空闲连接池后发送 SIGINT：必须在 3s 内（绝不等待 30s watch 超时）以 0 码优雅退出
+    drop(client);
+    let shutdown_start = Instant::now();
+    let exited = child
+        .sigint_and_wait(Duration::from_secs(3))
+        .await
+        .expect("挂起 30s watch 的 velox-mesh 收到 SIGINT 后未在 3s 内优雅退出");
+    assert!(
+        exited.success(),
+        "velox-mesh 收到 SIGINT 应以 0 码优雅退出：{exited:?}"
+    );
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(3),
+        "优雅退出耗时不应接近 30s watch 超时：{:?}",
+        shutdown_start.elapsed()
     );
 }

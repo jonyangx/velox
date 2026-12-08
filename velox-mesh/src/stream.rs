@@ -313,6 +313,48 @@ where
     }
 }
 
+/// 响应体租约包装：将服务级限流并发租约（[`crate::protection::RateLimitLease`]）
+/// 绑定至响应体完整生命周期，读完或客户端提前断连导致 Body Drop 时自动归还并发名额。
+struct LeaseBody {
+    inner: axum::body::Body,
+    _lease: crate::protection::RateLimitLease,
+}
+
+impl http_body::Body for LeaseBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        http_body::Body::is_end_stream(&self.inner)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::Body::size_hint(&self.inner)
+    }
+}
+
+/// 将限流并发租约附加到响应体生命周期（RAII）：响应体读完或客户端提前断开 Drop 后释放租约。
+pub fn attach_lease(
+    resp: axum::response::Response,
+    lease: crate::protection::RateLimitLease,
+) -> axum::response::Response {
+    let (parts, body) = resp.into_parts();
+    axum::response::Response::from_parts(
+        parts,
+        axum::body::Body::new(LeaseBody {
+            inner: body,
+            _lease: lease,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +486,60 @@ mod tests {
             .expect("归零应唤醒 notify 等待者")
             .expect("waiter 不应 panic");
         assert_eq!(cell.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn attach_lease_holds_until_body_dropped() {
+        use http_body_util::BodyExt;
+
+        let clock = Arc::new(crate::protection::MockClock::new());
+        let limiter = crate::protection::ServiceRateLimiter::new(
+            &crate::config::RateLimitConfig {
+                enabled: true,
+                qps: 0,
+                burst: 0,
+                max_concurrent: 1,
+            },
+            clock,
+        );
+
+        let lease = limiter.try_acquire().expect("首个并发租约应成功获取");
+        assert_eq!(limiter.view().inflight, 1);
+
+        let resp = axum::response::Response::new(axum::body::Body::from("hello-stream"));
+        let resp = attach_lease(resp, lease);
+
+        // 响应体未消费/Drop 前租约保持持有
+        assert_eq!(limiter.view().inflight, 1);
+        assert!(limiter.try_acquire().is_err());
+
+        let mut body = resp.into_body();
+        let frame = body
+            .frame()
+            .await
+            .expect("应产出数据帧")
+            .expect("数据帧不应出错");
+        assert_eq!(
+            frame.into_data().expect("应为 data 帧"),
+            Bytes::from_static(b"hello-stream")
+        );
+        assert_eq!(limiter.view().inflight, 1);
+
+        // Body Drop 后租约自动释放，并发名额立即恢复
+        drop(body);
+        assert_eq!(limiter.view().inflight, 0);
+
+        // 提前断开场景（未消费直接 Drop 响应）同样确定性释放
+        let lease2 = limiter.try_acquire().expect("释放后应可再次获取租约");
+        assert_eq!(limiter.view().inflight, 1);
+        let resp2 = attach_lease(
+            axum::response::Response::new(axum::body::Body::from("early-drop")),
+            lease2,
+        );
+        assert_eq!(limiter.view().inflight, 1);
+        drop(resp2);
+        assert_eq!(limiter.view().inflight, 0);
+        assert!(limiter.try_acquire().is_ok());
     }
 
     #[allow(unused)]

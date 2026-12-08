@@ -277,6 +277,8 @@ pub fn make_runtime_with_factories(
     Arc::new(MeshRuntime {
         mesh,
         plugins,
+        protection: Arc::new(velox_mesh::protection::ProtectionManager::disabled_default()),
+        metrics: velox_common::metrics::MetricsRegistry::new(),
         http_stream: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .build()

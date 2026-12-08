@@ -632,3 +632,213 @@ async fn c5_subprocess_env_override_fail_fast_and_graceful_shutdown() {
         "velox-config 收到 SIGINT 应以 0 码优雅退出：{exited:?}"
     );
 }
+
+// ============================================================================
+// C6：Prometheus `/metrics` + 缓存命中/未命中 + 限流饱和期豁免 + W3C traceparent（TC-4.1）
+// ============================================================================
+
+/// 从 Prometheus 文本中解析无标签指标的整数样本值（忽略 `# HELP` / `# TYPE` 注释行）。
+fn parse_prom_u64(body: &str, metric: &str) -> Option<u64> {
+    body.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(metric)?;
+        let val_str = rest.strip_prefix(' ')?.trim();
+        val_str.parse::<u64>().ok()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6_prometheus_metrics_cache_limit_exempt_and_traceparent() {
+    init_test_tracing();
+    let dir = TempDirGuard::new("velox-config-e2e-c6").unwrap();
+    let store = Arc::new(Store::open(dir.path(), Duration::from_secs(60)).unwrap());
+    let (base, shutdown) = spawn_in_process_config(Arc::clone(&store), 10).await;
+    let client = http_client();
+
+    // 1. 写配置 → 首读（cache miss）→ 二次读（cache hit）
+    let put_resp = client
+        .put(format!("{base}/api/v1/config/obs_ns/k1"))
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    let first_read = client
+        .get(format!("{base}/api/v1/config/obs_ns/k1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_read.status(), StatusCode::OK);
+    assert_eq!(
+        first_read.json::<Value>().await.unwrap(),
+        json!({"enabled": true})
+    );
+
+    let second_read = client
+        .get(format!("{base}/api/v1/config/obs_ns/k1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_read.status(), StatusCode::OK);
+    assert_eq!(
+        second_read.json::<Value>().await.unwrap(),
+        json!({"enabled": true})
+    );
+
+    // 2. GET /metrics 断言 200 + Prometheus 0.0.4 内容类型 + 缓存与 HTTP RED 指标
+    let metrics_resp = client.get(format!("{base}/metrics")).send().await.unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let content_type = metrics_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains("text/plain; version=0.0.4"),
+        "Content-Type 应符合 Prometheus 0.0.4：{content_type}"
+    );
+    let metrics_body = metrics_resp.text().await.unwrap();
+    let misses = parse_prom_u64(&metrics_body, "velox_config_cache_misses_total")
+        .expect("应输出 velox_config_cache_misses_total");
+    let hits = parse_prom_u64(&metrics_body, "velox_config_cache_hits_total")
+        .expect("应输出 velox_config_cache_hits_total");
+    assert!(
+        misses >= 1,
+        "首读应产生 cache miss >= 1，实际：{misses}\n{metrics_body}"
+    );
+    assert!(
+        hits >= 1,
+        "二次读应产生 cache hit >= 1，实际：{hits}\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("velox_config_http_requests_total"),
+        "应包含 velox_config_http_requests_total：\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("velox_config_http_request_duration_seconds_bucket"),
+        "应包含直方图 _bucket：\n{metrics_body}"
+    );
+
+    // 3. 携带合法 traceparent + x-request-id → 回写同 trace_id 的 traceparent 与一致的 x-request-id
+    let incoming_tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let incoming_span = "00f067aa0ba902b7";
+    let incoming_tp = format!("00-{incoming_tid}-{incoming_span}-01");
+    let traced_resp = client
+        .get(format!("{base}/api/v1/config/obs_ns/k1"))
+        .header(velox_common::trace::TRACEPARENT_HEADER, &incoming_tp)
+        .header(velox_common::trace::REQUEST_ID_HEADER, "req-config-c6")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(traced_resp.status(), StatusCode::OK);
+    let echoed_tp = traced_resp
+        .headers()
+        .get(velox_common::trace::TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("响应应回写 traceparent");
+    let (out_tid, out_span, out_flags) =
+        velox_common::trace::parse_traceparent(echoed_tp).expect("响应 traceparent 必须合法");
+    assert_eq!(out_tid, incoming_tid, "应保留入站 trace_id");
+    assert_ne!(out_span, incoming_span, "本服务应生成独立 span_id");
+    assert_eq!(out_flags, 1);
+    assert_eq!(
+        traced_resp
+            .headers()
+            .get(velox_common::trace::REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("req-config-c6")
+    );
+
+    // 不带 traceparent 时自动生成合法 traceparent，且 x-request-id 回退为 trace_id
+    let auto_resp = client
+        .get(format!("{base}/api/v1/config/obs_ns/k1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auto_resp.status(), StatusCode::OK);
+    let gen_tp = auto_resp
+        .headers()
+        .get(velox_common::trace::TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("缺失入站 traceparent 时应自动生成");
+    let (gen_tid, _, _) =
+        velox_common::trace::parse_traceparent(gen_tp).expect("自动生成的 traceparent 必须合法");
+    assert_eq!(
+        auto_resp
+            .headers()
+            .get(velox_common::trace::REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(gen_tid.as_str())
+    );
+
+    let _ = shutdown.send(());
+
+    // 4. 门闩占满 max_concurrent_requests = 1：业务请求 429，同时 /metrics 豁免返回 200 且 rate_limited_total >= 1
+    let (entered_tx, mut entered_rx) = mpsc::channel(4);
+    let (release_tx, release_rx) = watch::channel(false);
+    let latch = SlowLatch {
+        entered_tx,
+        release_rx,
+    };
+    let limit = ConcurrencyLimit::new(1);
+    let limited_routes = limit_routes(
+        limit.clone(),
+        Router::new().route("/api/v1/config/slow/k", get(held_business_route)),
+    );
+    let sat_app = api::with_observability(limited_routes, &store, limit).with_state(latch);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sat_addr = listener.local_addr().unwrap();
+    let (sat_shutdown_tx, sat_shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, sat_app)
+            .with_graceful_shutdown(async move {
+                let _ = sat_shutdown_rx.await;
+            })
+            .await;
+    });
+    let sat_base = format!("http://{sat_addr}");
+    let slow_url = format!("{sat_base}/api/v1/config/slow/k");
+
+    // 占满唯一并发名额
+    let c_hold = client.clone();
+    let u_hold = slow_url.clone();
+    let hold_task = tokio::spawn(async move { c_hold.get(u_hold).send().await.unwrap().status() });
+    entered_rx.recv().await.unwrap();
+
+    // 业务请求触发 429
+    let rej_resp = client.get(&slow_url).send().await.unwrap();
+    assert_eq!(rej_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 饱和期间 /metrics 豁免仍返回 200，且 velox_config_rate_limited_total >= 1
+    let sat_metrics = client
+        .get(format!("{sat_base}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sat_metrics.status(),
+        StatusCode::OK,
+        "并发限流饱和期间 /metrics 必须豁免并返回 200"
+    );
+    let sat_ct = sat_metrics
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        sat_ct.contains("text/plain; version=0.0.4"),
+        "饱和期间 /metrics Content-Type 异常：{sat_ct}"
+    );
+    let sat_body = sat_metrics.text().await.unwrap();
+    let rate_limited = parse_prom_u64(&sat_body, "velox_config_rate_limited_total")
+        .expect("应输出 velox_config_rate_limited_total");
+    assert!(
+        rate_limited >= 1,
+        "触发 429 后 velox_config_rate_limited_total 应 >= 1，实际：{rate_limited}\n{sat_body}"
+    );
+
+    let _ = release_tx.send(true);
+    assert_eq!(hold_task.await.unwrap(), StatusCode::OK);
+    let _ = sat_shutdown_tx.send(());
+}
