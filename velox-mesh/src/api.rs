@@ -76,6 +76,7 @@ async fn routes(State(rt): State<Arc<MeshRuntime>>) -> Json<serde_json::Value> {
 async fn status(State(rt): State<Arc<MeshRuntime>>) -> Json<serde_json::Value> {
     let snapshot = rt.mesh.discovery.snapshot();
     let ws = rt.mesh.discovery.watch_status();
+    let cs = rt.policy_sync.status();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": rt.mesh.started_at.elapsed().as_secs(),
@@ -86,6 +87,9 @@ async fn status(State(rt): State<Arc<MeshRuntime>>) -> Json<serde_json::Value> {
         "discovery_mode": ws.discovery_mode,
         "watch_state": ws.state.as_str(),
         "watch_index": ws.index,
+        "config_sync_state": cs.state.as_str(),
+        "config_revision": cs.revision,
+        "config_last_error": cs.last_error,
     }))
 }
 

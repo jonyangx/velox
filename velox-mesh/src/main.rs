@@ -17,6 +17,7 @@ use velox_mesh::{
     api,
     config::{Config, DiscoveryMode},
     discovery::{self, Discovery, WatchOptions},
+    policy_sync::{self, PolicySyncTracker},
     protection::ProtectionManager,
     serve, MeshRuntime, MeshState,
 };
@@ -61,17 +62,23 @@ async fn run() -> anyhow::Result<()> {
         started_at: Instant::now(),
     });
 
-    // 流量韧性保护管理器（005）+ 插件注册表（002）：
-    // assemble_with_protection 自动注册快照清理钩子至 discovery；
+    // 流量韧性保护管理器（005）+ 动态策略同步状态（008）+ 插件注册表（002）：
+    // assemble_full 自动注册快照清理钩子至 discovery；
     // h3 等插件 start 失败 → Failed 带原因（进程仍启动，管理面可见，§4.9.1）
     let protection = Arc::new(ProtectionManager::new(
         cfg.protection.clone(),
         cfg.load_balancer.strategy,
     ));
-    let rt = MeshRuntime::assemble_with_protection(
+    let policy_sync = if cfg.config_center.enabled {
+        PolicySyncTracker::enabled_initial()
+    } else {
+        PolicySyncTracker::disabled()
+    };
+    let rt = MeshRuntime::assemble_full(
         Arc::clone(&state),
         &cfg.plugins,
-        protection,
+        Arc::clone(&protection),
+        Arc::clone(&policy_sync),
         Duration::from_secs(cfg.proxy.request_timeout_secs),
         Duration::from_secs(cfg.proxy.stream_idle_timeout_secs),
     )?;
@@ -128,6 +135,25 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
+    // 后台动态治理策略 Watch 任务（008）：仅 config_center.enabled=true 时创建独立长超时 client 并启动
+    let config_watch_task = if cfg.config_center.enabled {
+        let config_watch_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(
+                cfg.config_center.watch_timeout_secs + 10,
+            ))
+            .build()?;
+        Some(tokio::spawn(policy_sync::run_config_watcher(
+            cfg.config_center.clone(),
+            config_watch_http,
+            protection,
+            policy_sync,
+            shutdown_rx.clone(),
+        )))
+    } else {
+        None
+    };
+
     let admin_app = api::admin_router(Arc::clone(&rt));
 
     let inbound_addr: SocketAddr = cfg
@@ -151,6 +177,7 @@ async fn run() -> anyhow::Result<()> {
         discovery_mode = cfg.registry.discovery_mode.as_str(),
         poll_secs = cfg.registry.poll_secs,
         lb_strategy = ?cfg.load_balancer.strategy,
+        config_center_enabled = cfg.config_center.enabled,
         "velox-mesh started (per-host daemon)"
     );
 
@@ -185,6 +212,9 @@ async fn run() -> anyhow::Result<()> {
     // drain 任务同通道收敛；等全部任务确认退出后再结束进程
     let _ = shutdown_tx.send(true);
     let _ = discovery_task.await;
+    if let Some(task) = config_watch_task {
+        let _ = task.await;
+    }
     let _ = inbound.await;
     let _ = admin.await;
     Ok(())

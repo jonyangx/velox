@@ -191,6 +191,8 @@ pub struct ServiceProtectionView {
 #[derive(Debug, Clone, Serialize)]
 pub struct ProtectionSnapshotView {
     pub default_lb_strategy: LoadBalancerStrategy,
+    pub policy_source: &'static str,
+    pub policy_revision: Option<u64>,
     pub services: Vec<ServiceProtectionView>,
 }
 
@@ -203,10 +205,23 @@ pub struct ResetResult {
     pub cleared_ejected_instances: usize,
 }
 
-/// 跨服务保护管理器（挂载于 `MeshRuntime`）。
-pub struct ProtectionManager {
+/// 当前生效的治理策略快照（由 `active` 读写锁保护，支持 `reload` / `reload_local_baseline` 原子切换）。
+#[derive(Debug, Clone)]
+struct ActivePolicy {
     config: ProtectionConfig,
     lb_default: LoadBalancerStrategy,
+    source: &'static str,
+    revision: Option<u64>,
+}
+
+/// 跨服务保护管理器（挂载于 `MeshRuntime`）。
+///
+/// 锁序约定：全局严格遵循 `active` -> `services`，禁止持有 `services` 锁时再获取 `active`，
+/// 防止 `resolve` 与 `reload` 并发交叉死锁或写入过期策略缓存。
+pub struct ProtectionManager {
+    baseline_config: ProtectionConfig,
+    baseline_lb: LoadBalancerStrategy,
+    active: RwLock<ActivePolicy>,
     clock: Arc<dyn Clock>,
     services: RwLock<HashMap<String, Arc<ServiceProtection>>>,
 }
@@ -221,9 +236,16 @@ impl ProtectionManager {
         lb_default: LoadBalancerStrategy,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        Self {
-            config,
+        let active = ActivePolicy {
+            config: config.clone(),
             lb_default,
+            source: "local",
+            revision: None,
+        };
+        Self {
+            baseline_config: config,
+            baseline_lb: lb_default,
+            active: RwLock::new(active),
             clock,
             services: RwLock::new(HashMap::new()),
         }
@@ -234,6 +256,67 @@ impl ProtectionManager {
         Self::new(ProtectionConfig::default(), LoadBalancerStrategy::default())
     }
 
+    /// 原子热更新治理策略（由 `policy_sync` 在远端配置校验通过后调用）：
+    /// 切换 `active` 为 `config_center` 来源并清空服务缓存，新请求按新策略惰性构建，
+    /// 存量请求继续持有旧 `Arc<ServiceProtection>` 安全完成。
+    pub fn reload(
+        &self,
+        config: ProtectionConfig,
+        lb_default: LoadBalancerStrategy,
+        revision: u64,
+    ) {
+        let service_overrides = config.services.len();
+        {
+            let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+            *active = ActivePolicy {
+                config,
+                lb_default,
+                source: "config_center",
+                revision: Some(revision),
+            };
+            let mut services = self.services.write().unwrap_or_else(|e| e.into_inner());
+            services.clear();
+        }
+        tracing::info!(
+            policy_source = "config_center",
+            policy_revision = revision,
+            default_lb_strategy = ?lb_default,
+            service_overrides = service_overrides,
+            "protection policy reloaded from config center"
+        );
+    }
+
+    /// 将生效策略平滑回退至启动期本地基线（远端 `policy_key` 被删除时由 `policy_sync` 调用）。
+    pub fn reload_local_baseline(&self) {
+        {
+            let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+            *active = ActivePolicy {
+                config: self.baseline_config.clone(),
+                lb_default: self.baseline_lb,
+                source: "local",
+                revision: None,
+            };
+            let mut services = self.services.write().unwrap_or_else(|e| e.into_inner());
+            services.clear();
+        }
+        tracing::info!(
+            policy_source = "local",
+            default_lb_strategy = ?self.baseline_lb,
+            "protection policy reverted to local baseline"
+        );
+    }
+
+    /// 返回当前生效策略的来源与版本号（`("local", None)` 或 `("config_center", Some(rev))`）。
+    pub fn policy_meta(&self) -> (&'static str, Option<u64>) {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        (active.source, active.revision)
+    }
+
+    /// 返回启动期不可变本地基线（供 `policy_sync` 合并远端仅覆写部分字段的策略）。
+    pub fn baseline(&self) -> (&ProtectionConfig, LoadBalancerStrategy) {
+        (&self.baseline_config, self.baseline_lb)
+    }
+
     /// 解析指定服务的保护管线（按服务名惰性创建，遵循「服务覆写 > default」合并规则）。
     pub fn resolve(&self, service: &str) -> Arc<ServiceProtection> {
         {
@@ -242,11 +325,13 @@ impl ProtectionManager {
                 return Arc::clone(existing);
             }
         }
+        // 严格遵循 `active` -> `services` 锁序，确保不会与 `reload` 交错插入旧策略缓存
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
         let mut w = self.services.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = w.get(service) {
             return Arc::clone(existing);
         }
-        let eff = self.config.resolve_for(service, self.lb_default);
+        let eff = active.config.resolve_for(service, active.lb_default);
         let sp = Arc::new(ServiceProtection {
             service: service.to_string(),
             lb_strategy: eff.lb_strategy,
@@ -291,6 +376,15 @@ impl ProtectionManager {
 
     /// 管理面全量态势快照（包含已显式配置或已活跃的服务，按服务名有序）。
     pub fn snapshot_view(&self) -> ProtectionSnapshotView {
+        let (default_lb_strategy, policy_source, policy_revision, configured_services) = {
+            let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+            (
+                active.lb_default,
+                active.source,
+                active.revision,
+                active.config.services.keys().cloned().collect::<Vec<_>>(),
+            )
+        };
         let mut ordered: BTreeMap<String, ServiceProtectionView> = BTreeMap::new();
         {
             let r = self.services.read().unwrap_or_else(|e| e.into_inner());
@@ -298,14 +392,16 @@ impl ProtectionManager {
                 ordered.insert(name.clone(), sp.view());
             }
         }
-        for name in self.config.services.keys() {
-            if !ordered.contains_key(name) {
-                let sp = self.resolve(name);
-                ordered.insert(name.clone(), sp.view());
+        for name in configured_services {
+            if let std::collections::btree_map::Entry::Vacant(slot) = ordered.entry(name) {
+                let sp = self.resolve(slot.key());
+                slot.insert(sp.view());
             }
         }
         ProtectionSnapshotView {
-            default_lb_strategy: self.lb_default,
+            default_lb_strategy,
+            policy_source,
+            policy_revision,
             services: ordered.into_values().collect(),
         }
     }
@@ -338,5 +434,78 @@ impl ProtectionManager {
             circuit_reset,
             cleared_ejected_instances,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{RateLimitConfig, ServiceProtectionConfig};
+
+    #[test]
+    fn reload_switches_active_policy_and_reverts_to_local_baseline() {
+        let mgr = ProtectionManager::with_clock(
+            ProtectionConfig::default(),
+            LoadBalancerStrategy::RoundRobin,
+            Arc::new(MockClock::new()),
+        );
+
+        // 初始态：local 基线
+        assert_eq!(mgr.policy_meta(), ("local", None));
+        assert_eq!(mgr.baseline().1, LoadBalancerStrategy::RoundRobin);
+        let before = mgr.resolve("orders");
+        assert_eq!(before.lb_strategy, LoadBalancerStrategy::RoundRobin);
+        assert!(before.rate_limiter.is_none());
+        let snap0 = mgr.snapshot_view();
+        assert_eq!(snap0.policy_source, "local");
+        assert_eq!(snap0.policy_revision, None);
+        assert_eq!(snap0.default_lb_strategy, LoadBalancerStrategy::RoundRobin);
+
+        // 热更新为远端策略（启用限流 + 切换 LB 策略）
+        let remote_cfg = ProtectionConfig {
+            default: ServiceProtectionConfig {
+                rate_limit: RateLimitConfig {
+                    enabled: true,
+                    qps: 1,
+                    burst: 1,
+                    max_concurrent: 0,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        mgr.reload(remote_cfg, LoadBalancerStrategy::LeastConnections, 7);
+
+        assert_eq!(mgr.policy_meta(), ("config_center", Some(7)));
+        // 存量请求持有的旧 Arc 仍保持旧策略不受破坏
+        assert_eq!(before.lb_strategy, LoadBalancerStrategy::RoundRobin);
+        assert!(before.rate_limiter.is_none());
+        // 新请求 resolve 生效新策略（缓存已清空并惰性重建）
+        let after = mgr.resolve("orders");
+        assert_eq!(after.lb_strategy, LoadBalancerStrategy::LeastConnections);
+        assert!(after.rate_limiter.is_some());
+        assert!(after.try_acquire_rate_limit().is_ok());
+        assert!(after.try_acquire_rate_limit().is_err());
+
+        let snap1 = mgr.snapshot_view();
+        assert_eq!(snap1.policy_source, "config_center");
+        assert_eq!(snap1.policy_revision, Some(7));
+        assert_eq!(
+            snap1.default_lb_strategy,
+            LoadBalancerStrategy::LeastConnections
+        );
+        assert_eq!(snap1.services.len(), 1);
+        assert!(snap1.services[0].rate_limit.enabled);
+
+        // 回退至本地基线
+        mgr.reload_local_baseline();
+        assert_eq!(mgr.policy_meta(), ("local", None));
+        let reverted = mgr.resolve("orders");
+        assert_eq!(reverted.lb_strategy, LoadBalancerStrategy::RoundRobin);
+        assert!(reverted.rate_limiter.is_none());
+        let snap2 = mgr.snapshot_view();
+        assert_eq!(snap2.policy_source, "local");
+        assert_eq!(snap2.policy_revision, None);
+        assert_eq!(snap2.default_lb_strategy, LoadBalancerStrategy::RoundRobin);
     }
 }

@@ -21,6 +21,8 @@ pub struct Config {
     pub load_balancer: LoadBalancerConfig,
     /// 流量韧性保护配置节（FR-1~FR-4/FR-7，005 §4.6；默认全关闭，支持按服务覆写）
     pub protection: ProtectionConfig,
+    /// 动态治理策略配置中心订阅配置节（FR-1，008；默认关闭）
+    pub config_center: ConfigCenterConfig,
 
     /// 日志配置（addlog）：目录/等级；`log_level` 为 load 末尾解析的生效等级
     /// 与来源（不参与 TOML 反序列化，由 resolve_level 填充）。
@@ -127,6 +129,95 @@ impl RegistryConfig {
                 "registry.watch_backoff_max_ms={} 小于 registry.watch_backoff_base_ms={}",
                 self.watch_backoff_max_ms, self.watch_backoff_base_ms
             ));
+        }
+        Ok(())
+    }
+}
+
+/// 配置中心动态治理策略订阅配置节（`[config_center]`，008 FR-1；默认关闭）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ConfigCenterConfig {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub namespace: String,
+    pub policy_key: String,
+    pub watch_timeout_secs: u64,
+    pub watch_backoff_base_ms: u64,
+    pub watch_backoff_max_ms: u64,
+}
+
+impl Default for ConfigCenterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: "http://127.0.0.1:8200".to_string(),
+            namespace: "velox-mesh".to_string(),
+            policy_key: "governance".to_string(),
+            watch_timeout_secs: 30,
+            watch_backoff_base_ms: 500,
+            watch_backoff_max_ms: 8000,
+        }
+    }
+}
+
+impl ConfigCenterConfig {
+    /// 启动期 fail-fast 校验（008 FR-1；无论 `enabled` 真假均校验，防止潜在坏配置）。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.endpoint.trim().is_empty() {
+            return Err("config_center.endpoint 不能为空".to_string());
+        }
+        if self.namespace.is_empty()
+            || !self
+                .namespace
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "config_center.namespace='{}' 非法（须非空且仅含 [a-zA-Z0-9_-]）",
+                self.namespace
+            ));
+        }
+        if self.policy_key.trim().is_empty() {
+            return Err("config_center.policy_key 不能为空".to_string());
+        }
+        if !(1..=300).contains(&self.watch_timeout_secs) {
+            return Err(format!(
+                "config_center.watch_timeout_secs={} 越界（合法域 1..=300）",
+                self.watch_timeout_secs
+            ));
+        }
+        if self.watch_backoff_base_ms < 50 {
+            return Err(format!(
+                "config_center.watch_backoff_base_ms={} 越界（合法域 >= 50）",
+                self.watch_backoff_base_ms
+            ));
+        }
+        if self.watch_backoff_max_ms < self.watch_backoff_base_ms {
+            return Err(format!(
+                "config_center.watch_backoff_max_ms={} 小于 config_center.watch_backoff_base_ms={}",
+                self.watch_backoff_max_ms, self.watch_backoff_base_ms
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 远端 `velox-config` 下发的动态治理策略载荷（008 FR-2/FR-3）。
+///
+/// 两个字段均可选；未提供部分由 `policy_sync` 沿用启动期本地基线合并生效。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DynamicGovernancePolicy {
+    pub load_balancer: Option<LoadBalancerConfig>,
+    pub protection: Option<ProtectionConfig>,
+}
+
+impl DynamicGovernancePolicy {
+    /// 校验远端治理策略合法性（先校验后切换，008 FR-3）。
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(p) = &self.protection {
+            p.validate()?;
         }
         Ok(())
     }
@@ -825,6 +916,10 @@ impl Config {
         if let Err(msg) = cfg.protection.validate() {
             return Err(anyhow::anyhow!("protection 配置非法：{msg}"));
         }
+        // 008 config_center 配置校验 fail-fast（FR-1；无论 enabled 真假均校验）
+        if let Err(msg) = cfg.config_center.validate() {
+            return Err(anyhow::anyhow!("config_center 配置非法：{msg}"));
+        }
 
         // 日志目录 env 覆盖（沿用非空 env_override 惯例）；level 不经该 helper，
         // 由 resolve_level 直接读 var_os（保留空串语义，见 velox-common log 组件 §4.4）
@@ -984,6 +1079,32 @@ impl Config {
         if let Some(v) = get_env("VELOX_MESH__PROTECTION__DEFAULT__RETRY__BUDGET_MIN_CONCURRENCY") {
             self.protection.default.retry.budget_min_concurrency =
                 parse_env("PROTECTION__DEFAULT__RETRY__BUDGET_MIN_CONCURRENCY", &v)?;
+        }
+
+        // 008 config_center
+        if let Some(v) = get_env("VELOX_MESH__CONFIG_CENTER__ENABLED") {
+            self.config_center.enabled = parse_env_bool("CONFIG_CENTER__ENABLED", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__CONFIG_CENTER__ENDPOINT") {
+            self.config_center.endpoint = v;
+        }
+        if let Some(v) = get_env("VELOX_MESH__CONFIG_CENTER__NAMESPACE") {
+            self.config_center.namespace = v;
+        }
+        if let Some(v) = get_env("VELOX_MESH__CONFIG_CENTER__POLICY_KEY") {
+            self.config_center.policy_key = v;
+        }
+        if let Some(v) = get_env("VELOX_MESH__CONFIG_CENTER__WATCH_TIMEOUT_SECS") {
+            self.config_center.watch_timeout_secs =
+                parse_env("CONFIG_CENTER__WATCH_TIMEOUT_SECS", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__CONFIG_CENTER__WATCH_BACKOFF_BASE_MS") {
+            self.config_center.watch_backoff_base_ms =
+                parse_env("CONFIG_CENTER__WATCH_BACKOFF_BASE_MS", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__CONFIG_CENTER__WATCH_BACKOFF_MAX_MS") {
+            self.config_center.watch_backoff_max_ms =
+                parse_env("CONFIG_CENTER__WATCH_BACKOFF_MAX_MS", &v)?;
         }
 
         Ok(())
@@ -1717,5 +1838,152 @@ qps = 10
             err.contains("PROTECTION__DEFAULT__RETRY__ENABLED") && err.contains("not_a_bool"),
             "{err}"
         );
+    }
+
+    // —— 008 TC-1.1：[config_center] 默认值、ENV 覆盖与全非法字段 fail-fast ——
+
+    #[test]
+    fn config_center_defaults_env_overrides_and_validation() {
+        // 默认值锚（enabled=false，零回归）
+        let cfg = Config::load(None).unwrap();
+        assert!(!cfg.config_center.enabled);
+        assert_eq!(cfg.config_center.endpoint, "http://127.0.0.1:8200");
+        assert_eq!(cfg.config_center.namespace, "velox-mesh");
+        assert_eq!(cfg.config_center.policy_key, "governance");
+        assert_eq!(cfg.config_center.watch_timeout_secs, 30);
+        assert_eq!(cfg.config_center.watch_backoff_base_ms, 500);
+        assert_eq!(cfg.config_center.watch_backoff_max_ms, 8000);
+
+        // ENV 覆盖优先于 TOML
+        let mut cfg = load_from(
+            r#"
+[config_center]
+enabled = false
+endpoint = "http://127.0.0.1:8200"
+namespace = "velox-mesh"
+policy_key = "governance"
+watch_timeout_secs = 20
+watch_backoff_base_ms = 200
+watch_backoff_max_ms = 4000
+"#,
+        )
+        .unwrap();
+        let env: BTreeMap<&str, &str> = BTreeMap::from([
+            ("VELOX_MESH__CONFIG_CENTER__ENABLED", "true"),
+            (
+                "VELOX_MESH__CONFIG_CENTER__ENDPOINT",
+                "http://10.0.0.8:8200",
+            ),
+            ("VELOX_MESH__CONFIG_CENTER__NAMESPACE", "prod_mesh-01"),
+            ("VELOX_MESH__CONFIG_CENTER__POLICY_KEY", "mesh.governance"),
+            ("VELOX_MESH__CONFIG_CENTER__WATCH_TIMEOUT_SECS", "60"),
+            ("VELOX_MESH__CONFIG_CENTER__WATCH_BACKOFF_BASE_MS", "100"),
+            ("VELOX_MESH__CONFIG_CENTER__WATCH_BACKOFF_MAX_MS", "5000"),
+        ]);
+        cfg.apply_resilience_env_overrides(|k| env.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        cfg.config_center.validate().unwrap();
+        assert!(cfg.config_center.enabled);
+        assert_eq!(cfg.config_center.endpoint, "http://10.0.0.8:8200");
+        assert_eq!(cfg.config_center.namespace, "prod_mesh-01");
+        assert_eq!(cfg.config_center.policy_key, "mesh.governance");
+        assert_eq!(cfg.config_center.watch_timeout_secs, 60);
+        assert_eq!(cfg.config_center.watch_backoff_base_ms, 100);
+        assert_eq!(cfg.config_center.watch_backoff_max_ms, 5000);
+
+        // ENV 解析非法值 fail-fast
+        let mut bad_env_cfg = Config::default();
+        let err = bad_env_cfg
+            .apply_resilience_env_overrides(|k| {
+                (k == "VELOX_MESH__CONFIG_CENTER__ENABLED").then(|| "maybe".to_string())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("CONFIG_CENTER__ENABLED") && err.contains("maybe"),
+            "{err}"
+        );
+        let err = bad_env_cfg
+            .apply_resilience_env_overrides(|k| {
+                (k == "VELOX_MESH__CONFIG_CENTER__WATCH_TIMEOUT_SECS").then(|| "abc".to_string())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("CONFIG_CENTER__WATCH_TIMEOUT_SECS") && err.contains("abc"),
+            "{err}"
+        );
+
+        // 所有非法字段 fail-fast（即便 enabled = false 也必须拦截）
+        let err = load_from("[config_center]\nenabled = false\nendpoint = \"   \"").unwrap_err();
+        assert!(err.contains("endpoint"), "{err}");
+
+        let err = load_from("[config_center]\nnamespace = \"\"").unwrap_err();
+        assert!(err.contains("namespace"), "{err}");
+        let err = load_from("[config_center]\nnamespace = \"velox.mesh\"").unwrap_err();
+        assert!(err.contains("namespace"), "{err}");
+        let err = load_from("[config_center]\nnamespace = \"velox/mesh\"").unwrap_err();
+        assert!(err.contains("namespace"), "{err}");
+        assert!(load_from("[config_center]\nnamespace = \"Mesh_01-prod\"").is_ok());
+
+        let err = load_from("[config_center]\npolicy_key = \"\"").unwrap_err();
+        assert!(err.contains("policy_key"), "{err}");
+        let err = load_from("[config_center]\npolicy_key = \"  \"").unwrap_err();
+        assert!(err.contains("policy_key"), "{err}");
+
+        let err = load_from("[config_center]\nwatch_timeout_secs = 0").unwrap_err();
+        assert!(err.contains("watch_timeout_secs=0"), "{err}");
+        let err = load_from("[config_center]\nwatch_timeout_secs = 301").unwrap_err();
+        assert!(err.contains("watch_timeout_secs=301"), "{err}");
+        assert!(load_from("[config_center]\nwatch_timeout_secs = 1").is_ok());
+        assert!(load_from("[config_center]\nwatch_timeout_secs = 300").is_ok());
+
+        let err = load_from("[config_center]\nwatch_backoff_base_ms = 49").unwrap_err();
+        assert!(err.contains("watch_backoff_base_ms=49"), "{err}");
+        assert!(load_from("[config_center]\nwatch_backoff_base_ms = 50").is_ok());
+
+        let err =
+            load_from("[config_center]\nwatch_backoff_base_ms = 500\nwatch_backoff_max_ms = 499")
+                .unwrap_err();
+        assert!(
+            err.contains("watch_backoff_max_ms=499") && err.contains("watch_backoff_base_ms=500"),
+            "{err}"
+        );
+        assert!(load_from(
+            "[config_center]\nwatch_backoff_base_ms = 500\nwatch_backoff_max_ms = 500"
+        )
+        .is_ok());
+
+        // DynamicGovernancePolicy JSON 解析与校验
+        let valid: DynamicGovernancePolicy = serde_json::from_str(
+            r#"{
+                "load_balancer": { "strategy": "least_connections" },
+                "protection": {
+                    "default": {
+                        "rate_limit": { "enabled": true, "qps": 10, "burst": 20 }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        valid.validate().unwrap();
+        assert_eq!(
+            valid.load_balancer.unwrap().strategy,
+            LoadBalancerStrategy::LeastConnections
+        );
+        assert!(valid.protection.unwrap().default.rate_limit.enabled);
+
+        let invalid: DynamicGovernancePolicy = serde_json::from_str(
+            r#"{
+                "protection": {
+                    "default": {
+                        "circuit_breaker": { "enabled": true, "failure_rate_threshold": 2.0 }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let err = invalid.validate().unwrap_err();
+        assert!(err.contains("failure_rate_threshold"), "{err}");
     }
 }

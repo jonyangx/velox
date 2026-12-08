@@ -278,6 +278,7 @@ pub fn make_runtime_with_factories(
         mesh,
         plugins,
         protection: Arc::new(velox_mesh::protection::ProtectionManager::disabled_default()),
+        policy_sync: velox_mesh::policy_sync::PolicySyncTracker::disabled(),
         metrics: velox_common::metrics::MetricsRegistry::new(),
         http_stream: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))

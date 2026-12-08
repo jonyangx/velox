@@ -60,7 +60,8 @@ velox 是一套以 Rust 构建的轻量微服务体系，目标运行环境为**
 |------|------|------|
 | 业务容器 → mesh | HTTP/1.1、HTTP/2 (h2c prior knowledge，h2 插件启用时逐连接协商) | localhost，明文即可 |
 | mesh → 业务服务 | HTTP/1.1、HTTP/2 (h2c)、HTTP/3 (QUIC)；应用层 A2A 1.0 / MCP 2026-07-28 透明代理 | 反向代理转发（协议插件矩阵，002/ADR 0006） |
-| mesh → registry | HTTP + JSON | 默认 watch 长轮询推送（`discovery_mode = "watch"`，005 / ADR 0008），保留 `poll` 周期拉取逃生门；mesh → config 动态下发留待后续演进 |
+| mesh → registry | HTTP + JSON | 默认 watch 长轮询推送（`discovery_mode = "watch"`，005 / ADR 0008），保留 `poll` 周期拉取逃生门 |
+| mesh → config | HTTP + JSON | 可选 watch 长轮询动态同步治理策略（`[config_center].enabled`，默认关闭，008 / ADR 0011）；宕机保留最后有效策略只读降级 |
 | 业务服务 → registry | HTTP + JSON | 注册、心跳、注销 |
 | 业务服务 → config | HTTP + JSON | 拉取配置 |
 | 业务服务 → SDK → 三件套 | HTTP + JSON（`/api/v1/`） | SDK 为进程内库、无端口；封装 registry 注册/心跳/注销/发现/watch、config 读取、mesh 数据面 `/proxy`（见 ADR 0007 / velox-client 子系统） |

@@ -14,6 +14,7 @@ pub mod api;
 pub mod config;
 pub mod discovery;
 pub mod plugins;
+pub mod policy_sync;
 pub mod probe;
 pub mod protection;
 pub mod proxy;
@@ -30,6 +31,7 @@ use velox_common::metrics::{DynamicMetrics, MetricsRegistry};
 use crate::config::PluginsConfig;
 use crate::discovery::{Discovery, WatchState};
 use crate::plugins::{builtin_factories, PluginRegistry};
+use crate::policy_sync::PolicySyncTracker;
 use crate::protection::ProtectionManager;
 
 /// mesh 共享状态（数据面与管理面共用；001 基线三字段原样保留）。
@@ -40,7 +42,7 @@ pub struct MeshState {
     pub started_at: Instant,
 }
 
-/// 插件化运行时（002/005/006）：MeshState + 插件注册表 + 保护管理器 + 指标注册表 + 流式通道 client + 超时口径。
+/// 插件化运行时（002/005/006/008）：MeshState + 插件注册表 + 保护管理器 + 动态策略同步状态 + 指标注册表 + 流式通道 client + 超时口径。
 ///
 /// 数据面/管理面 Router 均以 `Arc<MeshRuntime>` 为 state；既有入口
 /// [`api::inbound_router`]（`Arc<MeshState>`）内部以「默认注册表（仅 h1）+ 默认全关闭保护」包装，
@@ -50,6 +52,8 @@ pub struct MeshRuntime {
     pub plugins: Arc<PluginRegistry>,
     /// 流量韧性保护管理器（005：限流 / 熔断 / 异常摘除 / 安全重试 / 按服务 LB 策略）
     pub protection: Arc<ProtectionManager>,
+    /// 动态策略 Watch 同步状态跟踪器（008：配置中心热更新与管理面观测）
+    pub policy_sync: Arc<PolicySyncTracker>,
     /// Prometheus 可观测性指标注册表（006：管理面 `:8101/metrics` 导出）
     pub metrics: Arc<MetricsRegistry>,
     /// h1 Streaming 通道 client（仅 connect_timeout，无总超时；§4.3.1/D-4）
@@ -77,12 +81,31 @@ impl MeshRuntime {
         )
     }
 
-    /// 装配期构造（005 完整形态）：注册表 + 保护管理器，并经 `Weak<ProtectionManager>`
-    /// 将快照更新清理钩子挂载至 `mesh.discovery`（离线实例 outlier 状态同步回收，NFR-1）。
+    /// 装配期构造（005 兼容入口）：注册表 + 保护管理器，默认关闭动态策略同步。
     pub fn assemble_with_protection(
         mesh: Arc<MeshState>,
         plugins_cfg: &PluginsConfig,
         protection: Arc<ProtectionManager>,
+        request_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::assemble_full(
+            mesh,
+            plugins_cfg,
+            protection,
+            PolicySyncTracker::disabled(),
+            request_timeout,
+            stream_idle_timeout,
+        )
+    }
+
+    /// 装配期构造（008 完整形态）：注册表 + 保护管理器 + 动态策略同步状态跟踪器，
+    /// 并经 `Weak<ProtectionManager>` 将快照更新清理钩子挂载至 `mesh.discovery`（离线实例 outlier 状态同步回收，NFR-1）。
+    pub fn assemble_full(
+        mesh: Arc<MeshState>,
+        plugins_cfg: &PluginsConfig,
+        protection: Arc<ProtectionManager>,
+        policy_sync: Arc<PolicySyncTracker>,
         request_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> anyhow::Result<Arc<Self>> {
@@ -112,12 +135,14 @@ impl MeshRuntime {
             &metrics,
             Arc::downgrade(&mesh.discovery),
             Arc::downgrade(&protection),
+            Arc::downgrade(&policy_sync),
         );
 
         Ok(Arc::new(Self {
             mesh,
             plugins,
             protection,
+            policy_sync,
             metrics,
             http_stream,
             request_timeout,
@@ -125,7 +150,7 @@ impl MeshRuntime {
         }))
     }
 
-    /// 既有入口兼容构造：默认注册表（仅 h1）+ 全关闭保护 + 既有 client 复用 + 默认超时锚。
+    /// 既有入口兼容构造：默认注册表（仅 h1）+ 全关闭保护 + 关闭动态策略同步 + 既有 client 复用 + 默认超时锚。
     /// 供 `api::inbound_router(Arc<MeshState>)` 与既有测试缝使用（零回归形态）。
     pub fn legacy_default(mesh: Arc<MeshState>) -> Arc<Self> {
         let plugins = Arc::new(
@@ -133,16 +158,19 @@ impl MeshRuntime {
                 .expect("默认插件配置（enabled=[\"h1\"]）必然合法"),
         );
         let protection = Arc::new(ProtectionManager::disabled_default());
+        let policy_sync = PolicySyncTracker::disabled();
         let metrics = MetricsRegistry::new();
         register_mesh_metrics_collector(
             &metrics,
             Arc::downgrade(&mesh.discovery),
             Arc::downgrade(&protection),
+            Arc::downgrade(&policy_sync),
         );
         Self {
             mesh,
             plugins,
             protection,
+            policy_sync,
             metrics,
             // Streaming 通道复用既有 client（reqwest::Client 内部 Arc，克隆廉价；
             // 既有测试 client 无总超时，空闲超时由 stream_idle_timeout 兜底）
@@ -155,11 +183,12 @@ impl MeshRuntime {
 }
 
 /// 注册 mesh 动态抓取回调：仅持有 `Weak` 引用防止循环引用，在 `/metrics` 抓取瞬间
-/// 按需读取服务发现 watch 状态与保护层最新态势。
+/// 按需读取服务发现 watch 状态、动态策略同步状态与保护层最新态势。
 fn register_mesh_metrics_collector(
     metrics: &MetricsRegistry,
     discovery: Weak<Discovery>,
     protection: Weak<ProtectionManager>,
+    policy_sync: Weak<PolicySyncTracker>,
 ) {
     metrics.register_collector(move |m: &mut DynamicMetrics| {
         if let Some(disc) = discovery.upgrade() {
@@ -173,6 +202,21 @@ fn register_mesh_metrics_collector(
                 "Registry discovery watch state (0=degraded, 1=connected, 2=polling)",
                 &[],
                 state_val,
+            );
+        }
+        if let Some(ps) = policy_sync.upgrade() {
+            let st = ps.status();
+            m.gauge(
+                "velox_mesh_config_sync_state",
+                "Config center policy watch sync state (-1=disabled, 0=degraded, 1=connected)",
+                &[],
+                st.state.metric_value(),
+            );
+            m.counter(
+                "velox_mesh_config_sync_rejections_total",
+                "Total invalid remote governance policies rejected by mesh",
+                &[],
+                st.rejections_total,
             );
         }
         if let Some(prot) = protection.upgrade() {
