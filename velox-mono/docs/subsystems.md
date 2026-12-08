@@ -22,10 +22,11 @@
 | 做 | 不做 |
 |----|------|
 | 入站 HTTP 反向代理（`/proxy/{service}/...`）：HTTP/1.1 常驻 + 明文 h2c（prior knowledge，h2 插件启用时逐连接协商）；入站 h1 终结属核心监听层，不随 h1 插件停用变化（ADR 0006/N5 口径） | 业务逻辑处理 |
-| 基于 velox-registry 的服务发现与本地快照缓存 | 服务注册数据的管理（那是 registry 的事） |
-| 负载均衡（v0.1 轮询） | 复杂路由规则（灰度、熔断留待 v0.3+） |
+| 基于 velox-registry 的服务发现与本地快照缓存（默认 `watch` 长轮询实时感知，保留 `poll` 逃生门，005 / ADR 0008） | 服务注册数据的管理（那是 registry 的事） |
+| 负载均衡（默认轮询 `round_robin`，支持最少连接 `least_connections` 与平滑加权轮询 `weighted_round_robin`，005 / ADR 0008） | 复杂路由规则（灰度、标签路由留待后续演进） |
+| 流量韧性保护（005 / ADR 0008）：单机进程内服务级限流（QPS 令牌桶 + 最大并发）、服务级三态熔断、实例级异常摘除（含 Panic 阈值兜底）与幂等安全重试（含重试预算）；默认全关闭零回归，支持按服务覆盖 | 跨宿主机分布式配额/熔断状态同步；velox-config 中心化策略下发（待 config watch 后另立 ADR） |
 | 注册中心不可用时的只读降级 | 配置的存储与分发 |
-| 管理 API：路由表/实例表查询、插件清单与启停（`:8101`） | 跨宿主机的全局流量调度 |
+| 管理 API：路由表/实例表/watch 状态查询、插件清单与启停、保护态势查询与人工复位逃生门（`:8101`） | 跨宿主机的全局流量调度 |
 | 协议插件化数据面（002，ADR 0006）：传输插件 h1/h2/h3（出站候选链 h3→h2→h1，h3 仅连接建立期失败回退 + 失败负缓存）+ 应用协议插件 A2A 1.0 / MCP 2026-07-28 透明代理（零语义增值、零协议 SDK）；编译期注册 + 运行时启停状态机，`[plugins]` 声明初始集合与版本校验，drain 窗口默认 30s，panic 隔离（failed 可见、不自动重载） | 协议语义层增值（任务编排/工具审计/prompt 审查）；velox-config 中心化插件下发（后置演进，需 ADR） |
 | 响应体流式回吐（废除全量缓冲）：流式请求（gRPC/SSE 类）按空闲超时（默认 60s），普通请求维持总超时（默认 30s） | 请求体全双工透传（client-streaming，后置演进） |
 | 调用链路探测（trace staining）：`X-Velox-Trace-Probe: 1` 头触发链路决策模拟（零上游真实请求），返回 JSON 探测报告 + `[vx-probe]` 染色日志；探测仅绑 h1 骨架（D-5），新协议路径上探测头按普通头透传 | 分布式追踪采集上报（仅本地染色日志与探测报告） |
@@ -43,10 +44,13 @@
 GET  /healthz                        # 数据面健康检查（:8100）
 ANY  /proxy/{service}/*path          # 反向代理到目标服务健康实例
 GET  /api/v1/mesh/routes             # 当前路由快照（:8101）
-GET  /api/v1/mesh/status             # mesh 运行状态（:8101）
+GET  /api/v1/mesh/status             # mesh 运行状态与 watch 发现态（:8101）
 GET  /api/v1/mesh/plugins            # 已注册协议插件清单与状态（:8101，002）
 POST /api/v1/mesh/plugins/{name}/enable   # 启用插件（:8101，002）
 POST /api/v1/mesh/plugins/{name}/disable  # 停用插件（drain 排空，:8101，002）
+GET  /api/v1/mesh/protection         # 服务级保护态势与摘除实例列表（:8101，005）
+POST /api/v1/mesh/protection/{service}/reset # 人工复位熔断与摘除表逃生门（:8101，005）
+GET  /metrics                        # Prometheus 0.0.4 运行指标（仅管理面 :8101，006 / ADR 0009）
 ```
 
 ### 关键配置
@@ -57,8 +61,25 @@ inbound_addr = "0.0.0.0:8100"   # 数据面监听
 admin_addr   = "127.0.0.1:8101" # 管理 API 仅本机可访问
 
 [registry]
-endpoint     = "http://127.0.0.1:8300"
-poll_secs    = 5                # 快照刷新周期
+endpoint              = "http://127.0.0.1:8300"
+discovery_mode        = "watch" # "watch"（默认）| "poll"（005）
+watch_timeout_secs    = 30      # 长轮询超时（1..=300）
+watch_backoff_base_ms = 500
+watch_backoff_max_ms  = 8000
+poll_secs             = 5       # poll 模式快照刷新周期
+
+[load_balancer]
+strategy = "round_robin"        # round_robin | least_connections | weighted_round_robin（005）
+
+# 流量韧性保护（005，ADR 0008）：默认全关闭零回归，可按 [protection.services.<name>] 覆写
+[protection.default.rate_limit]
+enabled = false
+[protection.default.circuit_breaker]
+enabled = false
+[protection.default.outlier_detection]
+enabled = false
+[protection.default.retry]
+enabled = false
 
 [proxy]
 connect_timeout_secs = 3
@@ -80,7 +101,7 @@ level = "warn" # VELOX_MESH__LOG__LEVEL / RUST_LOG 可覆盖（调级须重启�
 
 ### 演进路线
 
-v0.1 轮询负载均衡 → v0.2 降级策略完善 / 最少连接 → v0.3 mTLS（TLS ALPN h2 随 mTLS 交付）、路由热更新 → v0.4+ 灰度、协议插件后置演进（h3 连接池/0-RTT、服务级协议标签、velox-config 插件下发——均见 ADR 0006）。原「v0.4+ gRPC 代理」条目已由 002 多协议插件矩阵（h2 + A2A/MCP 透明代理）取代（Q9）。
+v0.1 轮询负载均衡 → v0.2 降级策略完善 + 005 流量韧性保护（限流/熔断/异常摘除/安全重试/最少连接/平滑加权/watch 发现，ADR 0008）→ v0.3 mTLS（TLS ALPN h2 随 mTLS 交付）、路由热更新、可观测性（metrics + traceparent）→ v0.4+ 灰度、协议插件后置演进（h3 连接池/0-RTT、服务级协议标签、velox-config 插件/策略下发——均见 ADR 0006/0008）。原「v0.4+ gRPC 代理」条目已由 002 多协议插件矩阵（h2 + A2A/MCP 透明代理）取代（Q9）。
 
 ---
 
@@ -100,7 +121,8 @@ v0.1 轮询负载均衡 → v0.2 降级策略完善 / 最少连接 → v0.3 mTLS
 ### API 概览（v0.1）
 
 ```
-GET    /healthz                                  # 健康检查
+GET    /healthz                                  # 健康检查（豁免并发限流）
+GET    /metrics                                  # Prometheus 0.0.4 运行指标（豁免并发限流，006 / ADR 0009）
 GET    /api/v1/config/{namespace}                # 列举 namespace 下全部配置
 GET    /api/v1/config/{namespace}/{key}          # 读取单项配置
 PUT    /api/v1/config/{namespace}/{key}          # 写入（body = JSON 值）
@@ -167,6 +189,7 @@ v0.1 SQLite 存储 + TTL 读缓存 → v0.2 长轮询监听 + 版本号/etag（`
 
 ```
 GET    /healthz                                              # 健康检查
+GET    /metrics                                              # Prometheus 0.0.4 运行指标（006 / ADR 0009）
 POST   /api/v1/registry/services/{name}/instances            # 注册 → instance_id
 PUT    /api/v1/registry/services/{name}/instances/{id}/heartbeat  # 心跳续约
 DELETE /api/v1/registry/services/{name}/instances/{id}       # 注销

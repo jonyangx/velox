@@ -60,7 +60,7 @@ velox 是一套以 Rust 构建的轻量微服务体系，目标运行环境为**
 |------|------|------|
 | 业务容器 → mesh | HTTP/1.1、HTTP/2 (h2c prior knowledge，h2 插件启用时逐连接协商) | localhost，明文即可 |
 | mesh → 业务服务 | HTTP/1.1、HTTP/2 (h2c)、HTTP/3 (QUIC)；应用层 A2A 1.0 / MCP 2026-07-28 透明代理 | 反向代理转发（协议插件矩阵，002/ADR 0006） |
-| mesh → registry / config | HTTP + JSON | 周期拉取（pull），push 模式留待 v0.3+ |
+| mesh → registry | HTTP + JSON | 默认 watch 长轮询推送（`discovery_mode = "watch"`，005 / ADR 0008），保留 `poll` 周期拉取逃生门；mesh → config 动态下发留待后续演进 |
 | 业务服务 → registry | HTTP + JSON | 注册、心跳、注销 |
 | 业务服务 → config | HTTP + JSON | 拉取配置 |
 | 业务服务 → SDK → 三件套 | HTTP + JSON（`/api/v1/`） | SDK 为进程内库、无端口；封装 registry 注册/心跳/注销/发现/watch、config 读取、mesh 数据面 `/proxy`（见 ADR 0007 / velox-client 子系统） |
@@ -82,10 +82,10 @@ velox 是一套以 Rust 构建的轻量微服务体系，目标运行环境为**
 ### 4.2 服务发现与转发（mesh）
 
 ```
-1. mesh 启动时从 registry 全量拉取服务快照，此后每 5s 增量刷新
+1. mesh 启动时通过 registry watch 长轮询（默认）获取服务快照并实时接收实例变更推送（支持切换 poll 模式）
 2. 业务容器请求 http://localhost:8100/proxy/{service}/path
-3. mesh 在快照中按 service 名取健康实例 → 轮询负载均衡 → 反向代理转发
-4. registry 不可达时，mesh 使用最后一次成功快照（只读降级）
+3. mesh 经服务级限流/熔断检查 → 在快照中按 LB 策略与异常摘除过滤取健康实例 → 反向代理转发（幂等非流式支持安全重试）
+4. registry 不可达时，mesh 使用最后一次成功快照（只读降级）并按退避策略重连
 ```
 
 ### 4.3 配置分发（config）
