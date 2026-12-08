@@ -2,19 +2,56 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Request, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use velox_common::metrics::{status_class, MetricsRegistry};
 
 use crate::error::AppError;
 use crate::limit::{self, ConcurrencyLimit};
-use crate::store::Store;
+use crate::store::{RollbackResult, Store, StoreError};
+
+/// watch 超时缺省值（秒）
+pub const WATCH_TIMEOUT_DEFAULT_SECS: u64 = 30;
+/// watch 超时上限（秒；0 与 >300 返 400 invalid_parameter）
+pub const WATCH_TIMEOUT_MAX_SECS: u64 = 300;
+/// history 查询缺省条数
+pub const HISTORY_LIMIT_DEFAULT: usize = 20;
+/// history 查询上限条数（0 与 >200 返 400 invalid_parameter）
+pub const HISTORY_LIMIT_MAX: usize = 200;
+
+const METRIC_WATCH_ACTIVE: &str = "velox_config_watch_active_connections";
+const METRIC_WATCH_ACTIVE_HELP: &str = "Current number of active long-polling watch connections";
+
+/// 挂入 Router Extension 的关停信号接收端（避免与其他 watch::Receiver<bool> 类型冲突）。
+#[derive(Clone)]
+struct ShutdownSignal(tokio::sync::watch::Receiver<bool>);
+
+/// 挂起 watch 连接数的 RAII 守卫：进入等待 +1，唤醒/超时/关停/客户端提前断开时精确 -1。
+struct WatchActiveGuard {
+    metrics: Arc<MetricsRegistry>,
+}
+
+impl WatchActiveGuard {
+    fn enter(metrics: Arc<MetricsRegistry>) -> Self {
+        metrics.add_gauge(METRIC_WATCH_ACTIVE, METRIC_WATCH_ACTIVE_HELP, &[], 1);
+        Self { metrics }
+    }
+}
+
+impl Drop for WatchActiveGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .add_gauge(METRIC_WATCH_ACTIVE, METRIC_WATCH_ACTIVE_HELP, &[], -1);
+    }
+}
 
 /// 仅给业务路由挂限流层。`Router::route_layer` 语义（axum 0.8.9 源码实证，
 /// 见 `path_router.rs:311-341` 与 `method_routing.rs:967-993`）：
@@ -43,6 +80,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let metrics = MetricsRegistry::new();
+    metrics.set_gauge(METRIC_WATCH_ACTIVE, METRIC_WATCH_ACTIVE_HELP, &[], 0);
     let weak_store = Arc::downgrade(store);
     metrics.register_collector(move |dyn_metrics| {
         dyn_metrics.counter(
@@ -83,6 +121,7 @@ where
                 async move { metrics.http_response() }
             }),
         )
+        .layer(Extension(Arc::clone(&metrics)))
         .layer(middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,
@@ -92,12 +131,41 @@ where
         }))
 }
 
-/// 签名变更：新增上限参数。仅 main.rs 调用，无外部消费者，非破坏性。
+/// 签名保持兼容：委托 [`router_with_shutdown`] 并通过 `Extension` 持有永不触发的发送端，
+/// 防止通道关闭导致 watch 误判进入关停流程。
 pub fn router(store: Arc<Store>, max_concurrent_requests: usize) -> Router {
-    let limit = ConcurrencyLimit::new(max_concurrent_requests);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    router_with_shutdown(store, max_concurrent_requests, shutdown_rx)
+        .layer(Extension(Arc::new(shutdown_tx)))
+}
+
+/// 带优雅关停通道的生产路由装配（关停时立即唤醒全部挂起中的 watch 请求）。
+pub fn router_with_shutdown(
+    store: Arc<Store>,
+    max_concurrent_requests: usize,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Router {
+    router_with_limit_and_shutdown(
+        store,
+        ConcurrencyLimit::new(max_concurrent_requests),
+        shutdown,
+    )
+}
+
+/// 暴露并发限流句柄的路由装配（供隔离 E2E 共享同一限流池做确定性饱和测试）。
+pub fn router_with_limit_and_shutdown(
+    store: Arc<Store>,
+    limit: ConcurrencyLimit,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Router {
     let routes = limit_routes(
         limit.clone(),
         Router::new()
+            .route("/api/v1/config/{namespace}/{key}/history", get(get_history))
+            .route(
+                "/api/v1/config/{namespace}/{key}/rollback",
+                post(rollback_item),
+            )
             .route(
                 "/api/v1/config/{namespace}/{key}",
                 get(get_item).put(put_item).delete(delete_item),
@@ -105,9 +173,12 @@ pub fn router(store: Arc<Store>, max_concurrent_requests: usize) -> Router {
             .route("/api/v1/config/{namespace}", get(list_namespace))
             .route("/api/v1/config", get(list_namespaces)),
     )
+    .route("/api/v1/config/watch", get(watch)) // 独立于短请求并发限流池
     .route("/healthz", get(healthz)); // 豁免限流（Q1 默认方案）
 
-    with_observability(routes, &store, limit).with_state(store)
+    with_observability(routes, &store, limit)
+        .layer(Extension(ShutdownSignal(shutdown)))
+        .with_state(store)
 }
 
 /// 低基数端点归类（严禁将 namespace / key 原始路径写入 Prometheus 标签）。
@@ -116,12 +187,25 @@ fn classify_endpoint(path: &str) -> &'static str {
         "/healthz" => "healthz",
         "/metrics" => "metrics",
         "/api/v1/config" => "namespaces",
+        "/api/v1/config/watch" => "watch",
         _ => {
             if let Some(rest) = path.strip_prefix("/api/v1/config/") {
                 let mut segs = rest.split('/');
-                match (segs.next(), segs.next(), segs.next()) {
-                    (Some(ns), None, None) if !ns.is_empty() => "namespace",
-                    (Some(ns), Some(key), None) if !ns.is_empty() && !key.is_empty() => "item",
+                match (segs.next(), segs.next(), segs.next(), segs.next()) {
+                    (Some(ns), None, None, None) if !ns.is_empty() => "namespace",
+                    (Some(ns), Some(key), None, None) if !ns.is_empty() && !key.is_empty() => {
+                        "item"
+                    }
+                    (Some(ns), Some(key), Some("history"), None)
+                        if !ns.is_empty() && !key.is_empty() =>
+                    {
+                        "history"
+                    }
+                    (Some(ns), Some(key), Some("rollback"), None)
+                        if !ns.is_empty() && !key.is_empty() =>
+                    {
+                        "rollback"
+                    }
                     _ => "other",
                 }
             } else {
@@ -184,10 +268,7 @@ async fn delete_item(
         Ok(Json(json!({ "ok": true })))
     } else {
         // 与 get 语义对齐：删除不存在的项报 404
-        Err(AppError(crate::store::StoreError::NotFound {
-            namespace,
-            key,
-        }))
+        Err(AppError::from(StoreError::NotFound { namespace, key }))
     }
 }
 
@@ -196,7 +277,7 @@ async fn list_namespace(
     Path(namespace): Path<String>,
 ) -> Result<Json<BTreeMap<String, Value>>, AppError> {
     let items = store.list(&namespace).await?.ok_or_else(|| {
-        AppError(crate::store::StoreError::NotFound {
+        AppError::from(StoreError::NotFound {
             namespace: namespace.clone(),
             key: "*".to_string(),
         })
@@ -206,6 +287,147 @@ async fn list_namespace(
 
 async fn list_namespaces(State(store): State<Arc<Store>>) -> Result<Json<Vec<String>>, AppError> {
     Ok(Json(store.list_namespaces().await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct WatchQuery {
+    namespace: Option<String>,
+    revision: Option<u64>,
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RollbackRequest {
+    revision: u64,
+}
+
+fn resolve_timeout_secs(raw: Option<u64>) -> Result<u64, String> {
+    match raw {
+        None => Ok(WATCH_TIMEOUT_DEFAULT_SECS),
+        Some(0) => Err(format!(
+            "timeout_secs=0（要求 1..={WATCH_TIMEOUT_MAX_SECS}）"
+        )),
+        Some(t) if t > WATCH_TIMEOUT_MAX_SECS => Err(format!(
+            "timeout_secs={t}（要求 1..={WATCH_TIMEOUT_MAX_SECS}）"
+        )),
+        Some(t) => Ok(t),
+    }
+}
+
+fn resolve_history_limit(raw: Option<usize>) -> Result<usize, String> {
+    match raw {
+        None => Ok(HISTORY_LIMIT_DEFAULT),
+        Some(0) => Err(format!("limit=0（要求 1..={HISTORY_LIMIT_MAX}）")),
+        Some(n) if n > HISTORY_LIMIT_MAX => {
+            Err(format!("limit={n}（要求 1..={HISTORY_LIMIT_MAX}）"))
+        }
+        Some(n) => Ok(n),
+    }
+}
+
+async fn watch(
+    State(store): State<Arc<Store>>,
+    Extension(metrics): Extension<Arc<MetricsRegistry>>,
+    Extension(shutdown_signal): Extension<ShutdownSignal>,
+    params: Result<Query<WatchQuery>, QueryRejection>,
+) -> Result<Json<Value>, AppError> {
+    let Query(q) =
+        params.map_err(|rej| AppError::invalid_param(format!("query 参数解析失败：{rej}")))?;
+    let timeout_secs = resolve_timeout_secs(q.timeout_secs).map_err(AppError::invalid_param)?;
+    if let Some(ref ns) = q.namespace {
+        if !Store::is_valid_namespace(ns) {
+            return Err(AppError::from(StoreError::InvalidNamespace(ns.clone())));
+        }
+    }
+
+    // 先订阅再读 revision，杜绝读后变、通道漏通知竞态窗口
+    let mut rx = store.subscribe();
+    let cur_rev = store.current_revision();
+    let mut shutdown = shutdown_signal.0.clone();
+
+    if q.revision == Some(cur_rev) && !*shutdown.borrow_and_update() {
+        let mut watch_rev = cur_rev;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let active_guard = WatchActiveGuard::enter(metrics);
+        loop {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let change = rx.borrow_and_update().clone();
+                    if change.revision != watch_rev {
+                        let matched = match q.namespace.as_deref() {
+                            None => true,
+                            Some(target) => change.namespace.as_deref() == Some(target),
+                        };
+                        if matched {
+                            break;
+                        }
+                        watch_rev = change.revision;
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    break;
+                }
+            }
+        }
+        drop(active_guard);
+    }
+
+    let revision = store.current_revision();
+    match q.namespace {
+        Some(ns) => {
+            let items = store.list(&ns).await?.unwrap_or_default();
+            Ok(Json(json!({
+                "revision": revision,
+                "namespace": ns,
+                "items": items,
+            })))
+        }
+        None => {
+            let namespaces = store.all_snapshot().await?;
+            Ok(Json(json!({
+                "revision": revision,
+                "namespaces": namespaces,
+            })))
+        }
+    }
+}
+
+async fn get_history(
+    State(store): State<Arc<Store>>,
+    Path((namespace, key)): Path<(String, String)>,
+    params: Result<Query<HistoryQuery>, QueryRejection>,
+) -> Result<Json<Value>, AppError> {
+    let Query(q) =
+        params.map_err(|rej| AppError::invalid_param(format!("query 参数解析失败：{rej}")))?;
+    let limit = resolve_history_limit(q.limit).map_err(AppError::invalid_param)?;
+    let history = store.history(&namespace, &key, limit).await?;
+    Ok(Json(json!({
+        "namespace": namespace,
+        "key": key,
+        "history": history,
+    })))
+}
+
+async fn rollback_item(
+    State(store): State<Arc<Store>>,
+    Path((namespace, key)): Path<(String, String)>,
+    Json(req): Json<RollbackRequest>,
+) -> Result<Json<RollbackResult>, AppError> {
+    let result = store.rollback(&namespace, &key, req.revision).await?;
+    Ok(Json(result))
 }
 
 #[cfg(test)]
@@ -294,11 +516,83 @@ mod tests {
         assert_eq!(classify_endpoint("/healthz"), "healthz");
         assert_eq!(classify_endpoint("/metrics"), "metrics");
         assert_eq!(classify_endpoint("/api/v1/config"), "namespaces");
+        assert_eq!(classify_endpoint("/api/v1/config/watch"), "watch");
         assert_eq!(classify_endpoint("/api/v1/config/svc-a"), "namespace");
         assert_eq!(classify_endpoint("/api/v1/config/svc-a/key1"), "item");
+        assert_eq!(
+            classify_endpoint("/api/v1/config/svc-a/key1/history"),
+            "history"
+        );
+        assert_eq!(
+            classify_endpoint("/api/v1/config/svc-a/key1/rollback"),
+            "rollback"
+        );
         assert_eq!(classify_endpoint("/api/v1/config/"), "other");
         assert_eq!(classify_endpoint("/api/v1/config/svc-a/"), "other");
         assert_eq!(classify_endpoint("/api/v1/config/a/b/c"), "other");
+        assert_eq!(
+            classify_endpoint("/api/v1/config/a/b/history/extra"),
+            "other"
+        );
         assert_eq!(classify_endpoint("/nope"), "other");
+    }
+
+    #[test]
+    fn resolve_watch_timeout_and_history_limit_bounds() {
+        assert_eq!(resolve_timeout_secs(None).unwrap(), 30);
+        assert_eq!(resolve_timeout_secs(Some(1)).unwrap(), 1);
+        assert_eq!(resolve_timeout_secs(Some(300)).unwrap(), 300);
+        assert!(resolve_timeout_secs(Some(0)).is_err());
+        assert!(resolve_timeout_secs(Some(301)).is_err());
+
+        assert_eq!(resolve_history_limit(None).unwrap(), 20);
+        assert_eq!(resolve_history_limit(Some(1)).unwrap(), 1);
+        assert_eq!(resolve_history_limit(Some(200)).unwrap(), 200);
+        assert!(resolve_history_limit(Some(0)).is_err());
+        assert!(resolve_history_limit(Some(201)).is_err());
+    }
+
+    #[tokio::test]
+    async fn watch_and_history_reject_invalid_query_params() {
+        let store = Arc::new(temp_store());
+        let app = router(store, 2);
+
+        for uri in [
+            "/api/v1/config/watch?revision=abc",
+            "/api/v1/config/watch?revision=-1",
+            "/api/v1/config/watch?timeout_secs=0",
+            "/api/v1/config/watch?timeout_secs=301",
+            "/api/v1/config/watch?timeout_secs=abc",
+            "/api/v1/config/ns-a/k1/history?limit=0",
+            "/api/v1/config/ns-a/k1/history?limit=201",
+            "/api/v1/config/ns-a/k1/history?limit=abc",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body = body_json(res).await;
+            assert_eq!(body["code"], "invalid_parameter", "{uri}");
+        }
+
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/config/watch?namespace=bad$ns")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(res).await;
+        assert_eq!(body["code"], "invalid_namespace");
     }
 }

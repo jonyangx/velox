@@ -116,7 +116,7 @@ v0.1 轮询负载均衡 → v0.2 降级策略完善 + 005 流量韧性保护（�
 | 配置的写入、读取、删除（namespace + key 二级结构） | 配置内容的校验规则（由消费方负责） |
 | 落盘持久化（SQLite 单文件 `data/velox-config.db`，重启不丢） | 服务发现（那是 registry 的事） |
 | 按 namespace 列举配置 | 加密存储（v0.3+ 规划） |
-| 变更监听（长轮询，v0.2 规划） | 配置渲染/模板 |
+| 变更监听（长轮询 `watch`）、不可变版本历史与一键回滚（007 / ADR 0010） | 配置渲染/模板 |
 
 ### API 概览（v0.1）
 
@@ -127,6 +127,9 @@ GET    /api/v1/config/{namespace}                # 列举 namespace 下全部配
 GET    /api/v1/config/{namespace}/{key}          # 读取单项配置
 PUT    /api/v1/config/{namespace}/{key}          # 写入（body = JSON 值）
 DELETE /api/v1/config/{namespace}/{key}          # 删除
+GET    /api/v1/config/watch                      # 长轮询监听变更（?namespace=&revision=&timeout_secs=，豁免限流，007）
+GET    /api/v1/config/{namespace}/{key}/history  # 查询版本历史（?limit=20，007）
+POST   /api/v1/config/{namespace}/{key}/rollback # 一键回滚至指定 revision（body = {"revision": n}，007）
 ```
 
 ### 存储模型

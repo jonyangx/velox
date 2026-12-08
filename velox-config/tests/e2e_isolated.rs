@@ -842,3 +842,580 @@ async fn c6_prometheus_metrics_cache_limit_exempt_and_traceparent() {
     assert_eq!(hold_task.await.unwrap(), StatusCode::OK);
     let _ = sat_shutdown_tx.send(());
 }
+
+// ============================================================================
+// C7：Watch 四分支 + Namespace 过滤 + 活跃连接指标 + 并发限流隔离（TC-2.1）
+// ============================================================================
+
+fn http_client_with_timeout(timeout: Duration) -> Client {
+    Client::builder()
+        .timeout(timeout)
+        .no_proxy()
+        .build()
+        .expect("构建 reqwest 客户端失败")
+}
+
+async fn wait_watch_active_gauge(client: &Client, base: &str, expected: u64) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(resp) = client.get(format!("{base}/metrics")).send().await {
+            if resp.status() == StatusCode::OK {
+                if let Ok(body) = resp.text().await {
+                    if parse_prom_u64(&body, "velox_config_watch_active_connections")
+                        == Some(expected)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待 velox_config_watch_active_connections == {expected} 超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c7_config_watch_four_branches_namespace_filter_and_limit_isolation() {
+    init_test_tracing();
+    let dir = TempDirGuard::new("velox-config-e2e-c7").unwrap();
+    let store = Arc::new(Store::open(dir.path(), Duration::from_secs(60)).unwrap());
+    let (base, shutdown) = spawn_in_process_config(Arc::clone(&store), 10).await;
+    let client = http_client();
+    let long_client = http_client_with_timeout(Duration::from_secs(15));
+
+    // 1. 缺省 revision 立即返回 200（全量与单命名空间）
+    let t0 = Instant::now();
+    let init_all = client
+        .get(format!("{base}/api/v1/config/watch"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_all.status(), StatusCode::OK);
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    let init_all_body: Value = init_all.json().await.unwrap();
+    assert_eq!(init_all_body["revision"], 0);
+    assert_eq!(init_all_body["namespaces"], json!({}));
+
+    let init_ns = client
+        .get(format!("{base}/api/v1/config/watch?namespace=app-a"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_ns.status(), StatusCode::OK);
+    let init_ns_body: Value = init_ns.json().await.unwrap();
+    assert_eq!(init_ns_body["revision"], 0);
+    assert_eq!(init_ns_body["namespace"], "app-a");
+    assert_eq!(init_ns_body["items"], json!({}));
+
+    // 2. 非法参数返回 400
+    for uri in [
+        "/api/v1/config/watch?timeout_secs=0",
+        "/api/v1/config/watch?timeout_secs=301",
+        "/api/v1/config/watch?revision=abc",
+    ] {
+        let resp = client.get(format!("{base}{uri}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "invalid_parameter", "{uri}");
+    }
+    let bad_ns = client
+        .get(format!("{base}/api/v1/config/watch?namespace=bad$ns"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ns.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_ns.json::<Value>().await.unwrap()["code"],
+        "invalid_namespace"
+    );
+
+    // 3. 挂起订阅 app-a：验证活跃连接指标、无关命名空间不误唤醒、目标命名空间 500ms 内唤醒
+    let cur_rev = init_ns_body["revision"].as_u64().unwrap();
+    let watch_url =
+        format!("{base}/api/v1/config/watch?namespace=app-a&revision={cur_rev}&timeout_secs=10");
+    let watch_client = long_client.clone();
+    let watch_task = tokio::spawn(async move {
+        let resp = watch_client.get(watch_url).send().await.unwrap();
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap();
+        (status, body)
+    });
+
+    wait_watch_active_gauge(&client, &base, 1).await;
+
+    // 写入无关命名空间 app-b/k1：150ms 内不得误唤醒
+    let put_b = client
+        .put(format!("{base}/api/v1/config/app-b/k1"))
+        .json(&json!("other"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_b.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !watch_task.is_finished(),
+        "写入无关命名空间 app-b 不得误唤醒订阅 app-a 的 watch"
+    );
+    wait_watch_active_gauge(&client, &base, 1).await;
+
+    // 写入目标命名空间 app-a/k1：500ms 内立刻唤醒
+    let t_wake = Instant::now();
+    let put_a = client
+        .put(format!("{base}/api/v1/config/app-a/k1"))
+        .json(&json!({"v": 42}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_a.status(), StatusCode::OK);
+
+    let (w_status, w_body) = tokio::time::timeout(Duration::from_millis(500), watch_task)
+        .await
+        .expect("写入目标命名空间后应在 500ms 内唤醒 watch")
+        .unwrap();
+    assert_eq!(w_status, StatusCode::OK);
+    assert!(t_wake.elapsed() < Duration::from_millis(500));
+    assert_eq!(w_body["namespace"], "app-a");
+    let latest_rev = w_body["revision"].as_u64().unwrap();
+    assert!(
+        latest_rev > cur_rev,
+        "唤醒后的 revision 应推进：cur={cur_rev}, latest={latest_rev}"
+    );
+    assert_eq!(w_body["items"]["k1"], json!({"v": 42}));
+
+    // 唤醒后活跃连接指标归 0
+    wait_watch_active_gauge(&client, &base, 0).await;
+
+    // 4. 过旧与过大 revision 立即返回并纠正游标
+    let stale_t = Instant::now();
+    let stale = client
+        .get(format!(
+            "{base}/api/v1/config/watch?revision=0&timeout_secs=10"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::OK);
+    assert!(stale_t.elapsed() < Duration::from_millis(500));
+    let stale_body: Value = stale.json().await.unwrap();
+    assert_eq!(stale_body["revision"], latest_rev);
+    assert_eq!(stale_body["namespaces"]["app-a"]["k1"], json!({"v": 42}));
+
+    let future_t = Instant::now();
+    let future = client
+        .get(format!(
+            "{base}/api/v1/config/watch?revision=99999&timeout_secs=10"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(future.status(), StatusCode::OK);
+    assert!(future_t.elapsed() < Duration::from_millis(500));
+    let future_body: Value = future.json().await.unwrap();
+    assert_eq!(future_body["revision"], latest_rev);
+
+    // 5. 超时空转返回 200
+    let timeout_t = Instant::now();
+    let timed_out = long_client
+        .get(format!(
+            "{base}/api/v1/config/watch?namespace=app-a&revision={latest_rev}&timeout_secs=1"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status(), StatusCode::OK);
+    assert!(
+        timeout_t.elapsed() >= Duration::from_millis(800),
+        "挂起超时不应过早返回：{:?}",
+        timeout_t.elapsed()
+    );
+    let timed_out_body: Value = timed_out.json().await.unwrap();
+    assert_eq!(timed_out_body["revision"], latest_rev);
+    assert_eq!(timed_out_body["items"]["k1"], json!({"v": 42}));
+
+    let _ = shutdown.send(());
+
+    // 6. 并发限流隔离：max_concurrent_requests = 1 + 阻塞门闩占满业务池返回 429，
+    //    同时保持挂起 watch 不占业务名额且在饱和期仍能正常唤醒
+    let iso_dir = TempDirGuard::new("velox-config-e2e-c7-iso").unwrap();
+    let iso_store = Arc::new(Store::open(iso_dir.path(), Duration::from_secs(60)).unwrap());
+    let (entered_tx, mut entered_rx) = mpsc::channel(4);
+    let (release_tx, release_rx) = watch::channel(false);
+    let latch = SlowLatch {
+        entered_tx,
+        release_rx,
+    };
+    let limit = ConcurrencyLimit::new(1);
+    let slow_route = limit_routes(
+        limit.clone(),
+        Router::new()
+            .route("/test/slow", get(held_business_route))
+            .with_state(latch),
+    );
+    let (iso_watch_shutdown_tx, iso_watch_shutdown_rx) = watch::channel(false);
+    let iso_app =
+        api::router_with_limit_and_shutdown(Arc::clone(&iso_store), limit, iso_watch_shutdown_rx)
+            .merge(slow_route);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let iso_addr = listener.local_addr().unwrap();
+    let (iso_srv_shutdown_tx, iso_srv_shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, iso_app)
+            .with_graceful_shutdown(async move {
+                let _ = iso_srv_shutdown_rx.await;
+            })
+            .await;
+    });
+    let iso_base = format!("http://{iso_addr}");
+
+    // 先挂起一个 watch（不得占用业务并发限流池的唯一名额）
+    let iso_watch_client = long_client.clone();
+    let iso_watch_url =
+        format!("{iso_base}/api/v1/config/watch?namespace=iso&revision=0&timeout_secs=10");
+    let iso_watch_task = tokio::spawn(async move {
+        let resp = iso_watch_client.get(iso_watch_url).send().await.unwrap();
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap();
+        (status, body)
+    });
+    wait_watch_active_gauge(&client, &iso_base, 1).await;
+
+    // 占满唯一的业务并发名额（若 watch 占了名额，这里将直接 429 而不会进入门闩）
+    let hold_client = long_client.clone();
+    let slow_url = format!("{iso_base}/test/slow");
+    let hold_task =
+        tokio::spawn(async move { hold_client.get(slow_url).send().await.unwrap().status() });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("挂起 watch 不得占用业务并发名额")
+        .unwrap();
+
+    // 业务池已饱和，普通业务请求返回 429
+    let rejected = client
+        .get(format!("{iso_base}/api/v1/config"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["code"],
+        "too_many_requests"
+    );
+
+    // 业务池 429 饱和期间：/metrics 豁免返回 200，且触发变更可正常唤醒挂起 watch
+    let metrics_resp = client
+        .get(format!("{iso_base}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_text = metrics_resp.text().await.unwrap();
+    assert_eq!(
+        parse_prom_u64(&metrics_text, "velox_config_watch_active_connections"),
+        Some(1)
+    );
+    assert!(parse_prom_u64(&metrics_text, "velox_config_rate_limited_total").unwrap_or(0) >= 1);
+
+    iso_store.put("iso", "k1", json!("woke")).await.unwrap();
+    let (iso_w_status, iso_w_body) =
+        tokio::time::timeout(Duration::from_millis(500), iso_watch_task)
+            .await
+            .expect("业务池饱和期间挂起 watch 仍应在 500ms 内正常唤醒")
+            .unwrap();
+    assert_eq!(iso_w_status, StatusCode::OK);
+    assert_eq!(iso_w_body["items"]["k1"], json!("woke"));
+    wait_watch_active_gauge(&client, &iso_base, 0).await;
+
+    // 释放门闩，业务恢复 200
+    let _ = release_tx.send(true);
+    assert_eq!(hold_task.await.unwrap(), StatusCode::OK);
+    let recovered = client
+        .get(format!("{iso_base}/api/v1/config"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+
+    let _ = iso_watch_shutdown_tx.send(true);
+    let _ = iso_srv_shutdown_tx.send(());
+}
+
+// ============================================================================
+// C8：版本历史 + 一键回滚 + 重启持久化 + 挂起 Watch 优雅关停（TC-3.1）
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c8_config_history_rollback_persistence_and_watch_graceful_shutdown() {
+    init_test_tracing();
+    let dir = TempDirGuard::new("velox-config-e2e-c8").unwrap();
+    let store = Arc::new(Store::open(dir.path(), Duration::from_secs(60)).unwrap());
+    let (base, shutdown) = spawn_in_process_config(Arc::clone(&store), 10).await;
+    let client = http_client();
+    let long_client = http_client_with_timeout(Duration::from_secs(35));
+
+    // 1. 连续 PUT v1 → PUT v2 → DELETE
+    assert_eq!(
+        client
+            .put(format!("{base}/api/v1/config/hist_ns/k1"))
+            .json(&json!("v1"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .put(format!("{base}/api/v1/config/hist_ns/k1"))
+            .json(&json!("v2"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/v1/config/hist_ns/k1"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. 查询 history 断言 3 条倒序记录及 limit=2、非法 limit 返回 400
+    let hist_resp = client
+        .get(format!("{base}/api/v1/config/hist_ns/k1/history?limit=10"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hist_resp.status(), StatusCode::OK);
+    let hist_body: Value = hist_resp.json().await.unwrap();
+    assert_eq!(hist_body["namespace"], "hist_ns");
+    assert_eq!(hist_body["key"], "k1");
+    let entries = hist_body["history"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["action"], "delete");
+    assert!(entries[0]["value"].is_null());
+    assert_eq!(entries[1]["action"], "put");
+    assert_eq!(entries[1]["value"], json!("v2"));
+    assert_eq!(entries[2]["action"], "put");
+    assert_eq!(entries[2]["value"], json!("v1"));
+
+    let rev_del = entries[0]["revision"].as_u64().unwrap();
+    let rev_v2 = entries[1]["revision"].as_u64().unwrap();
+    let rev_v1 = entries[2]["revision"].as_u64().unwrap();
+    assert!(rev_del > rev_v2 && rev_v2 > rev_v1);
+
+    let limited_resp = client
+        .get(format!("{base}/api/v1/config/hist_ns/k1/history?limit=2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited_resp.status(), StatusCode::OK);
+    let limited_entries = limited_resp.json::<Value>().await.unwrap()["history"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(limited_entries.len(), 2);
+    assert_eq!(limited_entries[0]["action"], "delete");
+    assert_eq!(limited_entries[1]["action"], "put");
+
+    for bad_limit in ["0", "201", "abc"] {
+        let resp = client
+            .get(format!(
+                "{base}/api/v1/config/hist_ns/k1/history?limit={bad_limit}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "limit={bad_limit}");
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["code"],
+            "invalid_parameter"
+        );
+    }
+
+    // 3. 挂起 watch，再调用 POST .../rollback 回滚至 v1，验证恢复旧值、新增历史、并唤醒 watch
+    let watch_client = long_client.clone();
+    let watch_url =
+        format!("{base}/api/v1/config/watch?namespace=hist_ns&revision={rev_del}&timeout_secs=10");
+    let watch_task = tokio::spawn(async move {
+        let resp = watch_client.get(watch_url).send().await.unwrap();
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap();
+        (status, body)
+    });
+    wait_watch_active_gauge(&client, &base, 1).await;
+
+    let rb_resp = client
+        .post(format!("{base}/api/v1/config/hist_ns/k1/rollback"))
+        .json(&json!({ "revision": rev_v1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_resp.status(), StatusCode::OK);
+    let rb_body: Value = rb_resp.json().await.unwrap();
+    assert_eq!(rb_body["ok"], true);
+    assert_eq!(rb_body["rolled_back_to"], rev_v1);
+    let rev_rb = rb_body["revision"].as_u64().unwrap();
+    assert!(rev_rb > rev_del);
+
+    // 挂起 watch 应在 500ms 内被回滚事件唤醒
+    let (w_status, w_body) = tokio::time::timeout(Duration::from_millis(500), watch_task)
+        .await
+        .expect("rollback 应在 500ms 内唤醒挂起 watch")
+        .unwrap();
+    assert_eq!(w_status, StatusCode::OK);
+    assert_eq!(w_body["revision"], rev_rb);
+    assert_eq!(w_body["items"]["k1"], json!("v1"));
+
+    // GET 读回 v1，history 增至 4 条且最新为 rollback
+    let got_v1: Value = client
+        .get(format!("{base}/api/v1/config/hist_ns/k1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got_v1, json!("v1"));
+
+    let hist4_body: Value = client
+        .get(format!("{base}/api/v1/config/hist_ns/k1/history?limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries4 = hist4_body["history"].as_array().unwrap();
+    assert_eq!(entries4.len(), 4);
+    assert_eq!(entries4[0]["action"], "rollback");
+    assert_eq!(entries4[0]["revision"], rev_rb);
+    assert_eq!(entries4[0]["value"], json!("v1"));
+
+    // 4. 回滚不存在 revision 返回 404 revision_not_found
+    let not_found_rb = client
+        .post(format!("{base}/api/v1/config/hist_ns/k1/rollback"))
+        .json(&json!({ "revision": 999_999 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found_rb.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        not_found_rb.json::<Value>().await.unwrap()["code"],
+        "revision_not_found"
+    );
+
+    let _ = shutdown.send(());
+
+    // 5. 重启打开同一 SQLite 验证历史不丢失且 revision 续增不断档
+    let store2 = Arc::new(Store::open(dir.path(), Duration::ZERO).unwrap());
+    let (base2, shutdown2) = spawn_in_process_config(Arc::clone(&store2), 10).await;
+    let persisted_hist: Value = client
+        .get(format!("{base2}/api/v1/config/hist_ns/k1/history?limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(persisted_hist["history"].as_array().unwrap().len(), 4);
+
+    assert_eq!(
+        client
+            .put(format!("{base2}/api/v1/config/hist_ns/k1"))
+            .json(&json!("v3"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let after_restart: Value = client
+        .get(format!("{base2}/api/v1/config/hist_ns/k1/history?limit=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_v3 = after_restart["history"][0]["revision"].as_u64().unwrap();
+    assert!(
+        rev_v3 > rev_rb,
+        "重启后 revision 必须单调续增：before={rev_rb}, after={rev_v3}"
+    );
+    let _ = shutdown2.send(());
+
+    // 6. 真实 velox-config binary 子进程：存在挂起 watch（timeout_secs=30）时发送 SIGINT，
+    //    3s 内退出码 0 干净结束（不阻塞 30s）
+    let bin = env!("CARGO_BIN_EXE_velox-config");
+    let sub_dir = TempDirGuard::new("velox-config-e2e-c8-sub").unwrap();
+    let port = pick_free_port();
+    let data_dir: PathBuf = sub_dir.path().join("data");
+    let log_dir: PathBuf = sub_dir.path().join("logs");
+
+    let mut child = ChildGuard::new(
+        Command::new(bin)
+            .env("VELOX_CONFIG__SERVER__ADDR", format!("127.0.0.1:{port}"))
+            .env("VELOX_CONFIG__STORAGE__DATA_DIR", &data_dir)
+            .env("VELOX_CONFIG__LOG__DIR", &log_dir)
+            .env("VELOX_CONFIG__LOG__LEVEL", "warn")
+            .env_remove("RUST_LOG")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("启动 velox-config 子进程失败"),
+    );
+
+    let sub_base = format!("http://127.0.0.1:{port}");
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Ok(Some(st)) = child.try_wait() {
+            panic!("velox-config 子进程提前退出：{st}");
+        }
+        if let Ok(resp) = client.get(format!("{sub_base}/healthz")).send().await {
+            if resp.status() == StatusCode::OK {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "velox-config 子进程在超时前未通过 /healthz");
+
+    let sub_watch_client = long_client.clone();
+    let sub_watch_url = format!("{sub_base}/api/v1/config/watch?revision=0&timeout_secs=30");
+    let sub_watch_task =
+        tokio::spawn(async move { sub_watch_client.get(sub_watch_url).send().await });
+    wait_watch_active_gauge(&client, &sub_base, 1).await;
+
+    let t_sig = Instant::now();
+    let exited = child
+        .sigint_and_wait(Duration::from_secs(3))
+        .await
+        .expect("存在挂起 watch 时 velox-config 收到 SIGINT 必须在 3s 内优雅退出");
+    assert!(
+        exited.success(),
+        "velox-config 收到 SIGINT 应以 0 码优雅退出：{exited:?}"
+    );
+    assert!(
+        t_sig.elapsed() < Duration::from_secs(3),
+        "优雅退出耗时不应阻塞 30s：{:?}",
+        t_sig.elapsed()
+    );
+
+    let sub_watch_res = tokio::time::timeout(Duration::from_secs(2), sub_watch_task)
+        .await
+        .expect("子进程关停后挂起 watch 应迅速返回")
+        .unwrap();
+    if let Ok(resp) = sub_watch_res {
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+}

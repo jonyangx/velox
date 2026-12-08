@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::cache::NamespaceCache;
@@ -40,12 +41,43 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// 单个 namespace 的全部配置（key 排序，与列表接口的展示顺序一致）
 pub type NamespaceData = BTreeMap<String, Value>;
 
+/// 配置变更通知载荷（通过 `tokio::sync::watch` 广播给长轮询订阅者）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigChange {
+    pub revision: u64,
+    /// 最近一次变更所属的 namespace（启动初始化为 None）
+    pub namespace: Option<String>,
+}
+
+/// 单条不可变变更历史记录（按 `revision DESC` 暴露）。
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntry {
+    pub revision: u64,
+    pub action: String,
+    pub value: Option<Value>,
+    pub updated_at: i64,
+}
+
+/// 一键回滚执行结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct RollbackResult {
+    pub ok: bool,
+    pub revision: u64,
+    pub rolled_back_to: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("invalid namespace '{0}': only [a-zA-Z0-9_-] allowed")]
     InvalidNamespace(String),
     #[error("config '{key}' not found in namespace '{namespace}'")]
     NotFound { namespace: String, key: String },
+    #[error("revision {revision} not found for '{namespace}/{key}'")]
+    RevisionNotFound {
+        namespace: String,
+        key: String,
+        revision: u64,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -68,7 +100,11 @@ pub struct Store {
     /// 恢复），请求路径不出现 unwrap。
     conn: Arc<Mutex<Connection>>,
     /// namespace 快照读缓存（cache-aside），写路径提交后主动驱逐
-    cache: NamespaceCache,
+    cache: Arc<NamespaceCache>,
+    /// 全局配置变更广播通道：持久化单调递增 `revision` + 变更所属 namespace；
+    /// 在事务提交并驱逐缓存后使用 `send_replace` 更新，保证无订阅者时
+    /// `current_revision()` 仍保持最新，且唤醒订阅者前旧缓存已失效。
+    change_tx: Arc<tokio::sync::watch::Sender<ConfigChange>>,
     /// 读缓存命中累计次数
     cache_hits: AtomicU64,
     /// 读缓存未命中（回源 SQLite）累计次数
@@ -115,7 +151,17 @@ fn init_db(conn: &Connection) -> Result<(), StoreError> {
             value      TEXT NOT NULL,      -- JSON 序列化文本（UTF-8）
             updated_at INTEGER NOT NULL,   -- epoch 毫秒，为 v0.2 etag/长轮询预留
             PRIMARY KEY (namespace, key)
-        ) WITHOUT ROWID;",
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS config_history (
+            revision   INTEGER PRIMARY KEY AUTOINCREMENT,
+            namespace  TEXT NOT NULL,
+            key        TEXT NOT NULL,
+            action     TEXT NOT NULL,
+            value      TEXT,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_config_history_ns_key
+            ON config_history (namespace, key, revision DESC);",
     )?;
     Ok(())
 }
@@ -192,13 +238,38 @@ impl Store {
         let mut conn = Connection::open(data_dir.join(DB_FILE_NAME))?;
         init_db(&conn)?;
         migrate_json_files(&mut conn, &data_dir)?;
+        let max_rev: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(revision), 0) FROM config_history",
+            [],
+            |row| row.get(0),
+        )?;
+        let (change_tx, _) = tokio::sync::watch::channel(ConfigChange {
+            revision: u64::try_from(max_rev).unwrap_or(0),
+            namespace: None,
+        });
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            cache: NamespaceCache::new(cache_ttl),
+            cache: Arc::new(NamespaceCache::new(cache_ttl)),
+            change_tx: Arc::new(change_tx),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             db_errors: AtomicU64::new(0),
         })
+    }
+
+    /// 校验 namespace 字符集是否合法（供 HTTP 层参数校验复用）。
+    pub fn is_valid_namespace(ns: &str) -> bool {
+        valid_namespace(ns)
+    }
+
+    /// 当前全局持久化 revision（重启后从 `config_history` 最大值续增）。
+    pub fn current_revision(&self) -> u64 {
+        self.change_tx.borrow().revision
+    }
+
+    /// 订阅配置变更广播（供长轮询 Watch 使用）。
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<ConfigChange> {
+        self.change_tx.subscribe()
     }
 
     /// 返回缓存命中/未命中与存储错误的只读累计快照（供 `/metrics` 动态采集）。
@@ -241,9 +312,9 @@ impl Store {
         result
     }
 
-    /// 写入（单行 upsert）。序列化在当前线程完成（纯 CPU、数据量小），
-    /// 阻塞的 DB 调用进 `spawn_blocking`；提交成功后驱逐该 namespace 的
-    /// 缓存快照，保证「读己之写」。
+    /// 写入（单行 upsert + 同事务追加历史）。序列化在当前线程完成（纯 CPU、数据量小），
+    /// 阻塞的 DB 调用进 `spawn_blocking`；事务提交后先驱逐该 namespace 的缓存快照、
+    /// 再广播新 `ConfigChange`，保证「读己之写」且被唤醒订阅者不读旧缓存。
     pub async fn put(&self, namespace: &str, key: &str, value: Value) -> Result<(), StoreError> {
         if !valid_namespace(namespace) {
             return Err(StoreError::InvalidNamespace(namespace.to_string()));
@@ -252,29 +323,43 @@ impl Store {
         let ns = namespace.to_string();
         let k = key.to_string();
         let now = now_millis();
-        // 先 SELECT 只是为了日志里的 existed 字段：与 upsert 不在同一事务，
-        // 并发写交错时该字段仅尽力而为，不影响正确性
-        let existed = self
+        let cache = Arc::clone(&self.cache);
+        let change_tx = Arc::clone(&self.change_tx);
+        let (existed, revision) = self
             .with_conn(move |conn| {
-                let existed: Option<i64> = conn
+                let tx = conn.transaction()?;
+                let existed: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM config WHERE namespace = ?1 AND key = ?2",
                         params![ns, k],
                         |row| row.get(0),
                     )
                     .optional()?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO config (namespace, key, value, updated_at)
                      VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT (namespace, key) DO UPDATE
                      SET value = excluded.value, updated_at = excluded.updated_at",
                     params![ns, k, raw, now],
                 )?;
-                Ok(existed.is_some())
+                tx.execute(
+                    "INSERT INTO config_history (namespace, key, action, value, updated_at)
+                     VALUES (?1, ?2, 'put', ?3, ?4)",
+                    params![ns, k, raw, now],
+                )?;
+                let revision = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+                tx.commit()?;
+                // 严格保序：先驱逐缓存再唤醒 watch，防读旧缓存；
+                // 在 conn 锁内执行避免并发写交错导致 revision 倒退。
+                cache.invalidate(&ns);
+                let _ = change_tx.send_replace(ConfigChange {
+                    revision,
+                    namespace: Some(ns),
+                });
+                Ok((existed.is_some(), revision))
             })
             .await?;
-        self.cache.invalidate(namespace);
-        tracing::info!(namespace, key, existed, "config written");
+        tracing::info!(namespace, key, existed, revision, "config written");
         Ok(())
     }
 
@@ -295,24 +380,203 @@ impl Store {
     }
 
     /// 删除单项；返回是否确有删除（`rows_affected > 0` 即命中）。
-    /// 未命中时无数据变化，不驱逐缓存。
+    /// 仅当命中时同事务追加 `delete` 历史、先驱逐缓存再广播新 `ConfigChange`；
+    /// 未命中时无数据变化，不推进 revision、不写历史、不驱逐缓存。
     pub async fn delete(&self, namespace: &str, key: &str) -> Result<bool, StoreError> {
         let ns = namespace.to_string();
         let k = key.to_string();
-        let removed = self
+        let now = now_millis();
+        let cache = Arc::clone(&self.cache);
+        let change_tx = Arc::clone(&self.change_tx);
+        let deleted_rev = self
             .with_conn(move |conn| {
-                let affected = conn.execute(
+                let tx = conn.transaction()?;
+                let affected = tx.execute(
                     "DELETE FROM config WHERE namespace = ?1 AND key = ?2",
                     params![ns, k],
                 )?;
-                Ok(affected > 0)
+                if affected == 0 {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "INSERT INTO config_history (namespace, key, action, value, updated_at)
+                     VALUES (?1, ?2, 'delete', NULL, ?3)",
+                    params![ns, k, now],
+                )?;
+                let revision = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+                tx.commit()?;
+                cache.invalidate(&ns);
+                let _ = change_tx.send_replace(ConfigChange {
+                    revision,
+                    namespace: Some(ns),
+                });
+                Ok(Some(revision))
             })
             .await?;
-        if removed {
-            self.cache.invalidate(namespace);
-            tracing::info!(namespace, key, "config deleted");
+        if let Some(revision) = deleted_rev {
+            tracing::info!(namespace, key, revision, "config deleted");
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(removed)
+    }
+
+    /// 读取全量配置快照（按 namespace、key 排序；供 Watch 全量订阅使用）。
+    pub async fn all_snapshot(&self) -> Result<BTreeMap<String, NamespaceData>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT namespace, key, value FROM config ORDER BY namespace, key")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut snapshot: BTreeMap<String, NamespaceData> = BTreeMap::new();
+            for row in rows {
+                let (ns, key, raw) = row?;
+                let value: Value = serde_json::from_str(&raw)?;
+                snapshot.entry(ns).or_default().insert(key, value);
+            }
+            Ok(snapshot)
+        })
+        .await
+    }
+
+    /// 查询单个配置项的变更历史（按 `revision DESC` 倒序，最多返回 `limit` 条）。
+    pub async fn history(
+        &self,
+        namespace: &str,
+        key: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, StoreError> {
+        if !valid_namespace(namespace) {
+            return Err(StoreError::InvalidNamespace(namespace.to_string()));
+        }
+        let ns = namespace.to_string();
+        let k = key.to_string();
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT revision, action, value, updated_at
+                 FROM config_history
+                 WHERE namespace = ?1 AND key = ?2
+                 ORDER BY revision DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![ns, k, limit_i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            let mut entries = Vec::new();
+            for row in rows {
+                let (rev, action, raw_value, updated_at) = row?;
+                let value = match raw_value {
+                    Some(raw) => Some(serde_json::from_str(&raw)?),
+                    None => None,
+                };
+                entries.push(HistoryEntry {
+                    revision: u64::try_from(rev).unwrap_or(0),
+                    action,
+                    value,
+                    updated_at,
+                });
+            }
+            Ok(entries)
+        })
+        .await
+    }
+
+    /// 将单个配置项一键回滚至指定 `target_revision`（单事务完成当前值恢复与 `rollback`
+    /// 历史追加）；提交后先驱逐缓存再广播新 `ConfigChange`。
+    pub async fn rollback(
+        &self,
+        namespace: &str,
+        key: &str,
+        target_revision: u64,
+    ) -> Result<RollbackResult, StoreError> {
+        if !valid_namespace(namespace) {
+            return Err(StoreError::InvalidNamespace(namespace.to_string()));
+        }
+        let Ok(target_rev_i64) = i64::try_from(target_revision) else {
+            return Err(StoreError::RevisionNotFound {
+                namespace: namespace.to_string(),
+                key: key.to_string(),
+                revision: target_revision,
+            });
+        };
+        let ns = namespace.to_string();
+        let k = key.to_string();
+        let now = now_millis();
+        let cache = Arc::clone(&self.cache);
+        let change_tx = Arc::clone(&self.change_tx);
+        let result = self
+            .with_conn(move |conn| {
+                let tx = conn.transaction()?;
+                let target: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT value FROM config_history
+                         WHERE namespace = ?1 AND key = ?2 AND revision = ?3",
+                        params![ns, k, target_rev_i64],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?;
+                let Some(target_value) = target else {
+                    return Err(StoreError::RevisionNotFound {
+                        namespace: ns,
+                        key: k,
+                        revision: target_revision,
+                    });
+                };
+                match &target_value {
+                    Some(raw) => {
+                        tx.execute(
+                            "INSERT INTO config (namespace, key, value, updated_at)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT (namespace, key) DO UPDATE
+                             SET value = excluded.value, updated_at = excluded.updated_at",
+                            params![ns, k, raw, now],
+                        )?;
+                    }
+                    None => {
+                        tx.execute(
+                            "DELETE FROM config WHERE namespace = ?1 AND key = ?2",
+                            params![ns, k],
+                        )?;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO config_history (namespace, key, action, value, updated_at)
+                     VALUES (?1, ?2, 'rollback', ?3, ?4)",
+                    params![ns, k, target_value, now],
+                )?;
+                let new_rev = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+                tx.commit()?;
+                cache.invalidate(&ns);
+                let _ = change_tx.send_replace(ConfigChange {
+                    revision: new_rev,
+                    namespace: Some(ns),
+                });
+                Ok(RollbackResult {
+                    ok: true,
+                    revision: new_rev,
+                    rolled_back_to: target_revision,
+                })
+            })
+            .await?;
+        tracing::info!(
+            namespace,
+            key,
+            target_revision,
+            revision = result.revision,
+            "config rolled back"
+        );
+        Ok(result)
     }
 
     /// 列举 namespace 下全部配置；`Ok(None)` 表示 namespace 不存在。
@@ -592,6 +856,141 @@ mod tests {
             Err(StoreError::Sqlite(_))
         ));
         assert_eq!(store.metrics_stats().db_errors, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// TC-1.1：put(v1) → put(v2) → delete → rollback(v1) → rollback(delete_rev)
+    /// 全流程验证 revision 严格递增、history 倒序完整、不存在 revision 报 RevisionNotFound、
+    /// all_snapshot 一致、以及重开同一 SQLite 文件后 revision 续增不断档。
+    #[tokio::test]
+    async fn history_rollback_snapshot_and_revision_persistence() {
+        let dir = temp_data_dir();
+        let rev_after_first_session = {
+            let store = Store::open(&dir, TEST_TTL).unwrap();
+            assert_eq!(store.current_revision(), 0);
+            assert!(Store::is_valid_namespace("svc-a"));
+            assert!(!Store::is_valid_namespace("../evil"));
+
+            let mut rx = store.subscribe();
+
+            // 1. put(v1)
+            store.put("svc-a", "k1", json!({"v": 1})).await.unwrap();
+            let rev_v1 = store.current_revision();
+            assert_eq!(rev_v1, 1);
+            rx.changed().await.unwrap();
+            assert_eq!(
+                *rx.borrow(),
+                ConfigChange {
+                    revision: 1,
+                    namespace: Some("svc-a".to_string()),
+                }
+            );
+
+            // 2. put(v2)
+            store.put("svc-a", "k1", json!({"v": 2})).await.unwrap();
+            let rev_v2 = store.current_revision();
+            assert_eq!(rev_v2, 2);
+
+            // 写入另一个 namespace 检验 all_snapshot 与跨 key 回滚隔离
+            store.put("svc-b", "other", json!("hello")).await.unwrap();
+            let rev_other = store.current_revision();
+            assert_eq!(rev_other, 3);
+
+            let snap = store.all_snapshot().await.unwrap();
+            assert_eq!(snap.len(), 2);
+            assert_eq!(snap["svc-a"]["k1"], json!({"v": 2}));
+            assert_eq!(snap["svc-b"]["other"], json!("hello"));
+
+            // 3. delete（命中推进 revision；未命中不推进 revision、不写历史）
+            assert!(store.delete("svc-a", "k1").await.unwrap());
+            let rev_del = store.current_revision();
+            assert_eq!(rev_del, 4);
+            assert!(!store.delete("svc-a", "k1").await.unwrap());
+            assert_eq!(store.current_revision(), rev_del);
+
+            // 4. rollback(v1)：恢复值并写入 action = "rollback"
+            let rb1 = store.rollback("svc-a", "k1", rev_v1).await.unwrap();
+            assert!(rb1.ok);
+            assert_eq!(rb1.rolled_back_to, rev_v1);
+            assert_eq!(rb1.revision, 5);
+            assert_eq!(store.current_revision(), 5);
+            assert_eq!(store.get("svc-a", "k1").await.unwrap(), json!({"v": 1}));
+
+            // 5. rollback(delete_rev)：恢复为删除状态（key 消失）
+            let rb2 = store.rollback("svc-a", "k1", rev_del).await.unwrap();
+            assert!(rb2.ok);
+            assert_eq!(rb2.rolled_back_to, rev_del);
+            assert_eq!(rb2.revision, 6);
+            assert_eq!(store.current_revision(), 6);
+            assert!(matches!(
+                store.get("svc-a", "k1").await,
+                Err(StoreError::NotFound { .. })
+            ));
+
+            // 删光 svc-a 后，all_snapshot 仅剩 svc-b
+            let snap_after = store.all_snapshot().await.unwrap();
+            assert!(!snap_after.contains_key("svc-a"));
+            assert_eq!(snap_after["svc-b"]["other"], json!("hello"));
+
+            // history 按 revision DESC 完整返回 5 条记录
+            let hist = store.history("svc-a", "k1", 20).await.unwrap();
+            assert_eq!(hist.len(), 5);
+            assert_eq!(hist[0].revision, 6);
+            assert_eq!(hist[0].action, "rollback");
+            assert_eq!(hist[0].value, None);
+            assert_eq!(hist[1].revision, 5);
+            assert_eq!(hist[1].action, "rollback");
+            assert_eq!(hist[1].value, Some(json!({"v": 1})));
+            assert_eq!(hist[2].revision, 4);
+            assert_eq!(hist[2].action, "delete");
+            assert_eq!(hist[2].value, None);
+            assert_eq!(hist[3].revision, 2);
+            assert_eq!(hist[3].action, "put");
+            assert_eq!(hist[3].value, Some(json!({"v": 2})));
+            assert_eq!(hist[4].revision, 1);
+            assert_eq!(hist[4].action, "put");
+            assert_eq!(hist[4].value, Some(json!({"v": 1})));
+
+            // limit 截断验证
+            let limited = store.history("svc-a", "k1", 2).await.unwrap();
+            assert_eq!(limited.len(), 2);
+            assert_eq!(limited[0].revision, 6);
+            assert_eq!(limited[1].revision, 5);
+
+            // 不存在 revision 或属于其他 (namespace, key) 的 revision 报 RevisionNotFound
+            assert!(matches!(
+                store.rollback("svc-a", "k1", 9999).await,
+                Err(StoreError::RevisionNotFound { revision: 9999, .. })
+            ));
+            assert!(matches!(
+                store.rollback("svc-a", "k1", rev_other).await,
+                Err(StoreError::RevisionNotFound { revision: 3, .. })
+            ));
+            assert!(matches!(
+                store.rollback("svc-a", "k1", u64::MAX).await,
+                Err(StoreError::RevisionNotFound { .. })
+            ));
+            assert!(matches!(
+                store.history("../evil", "k1", 10).await,
+                Err(StoreError::InvalidNamespace(_))
+            ));
+            assert!(matches!(
+                store.rollback("../evil", "k1", 1).await,
+                Err(StoreError::InvalidNamespace(_))
+            ));
+
+            store.current_revision()
+        };
+
+        // 重开同一 SQLite 文件：current_revision 保持 6，再写续增为 7 不断档，历史完整保留
+        let reopened = Store::open(&dir, TEST_TTL).unwrap();
+        assert_eq!(reopened.current_revision(), rev_after_first_session);
+        let hist_reopened = reopened.history("svc-a", "k1", 20).await.unwrap();
+        assert_eq!(hist_reopened.len(), 5);
+
+        reopened.put("svc-a", "k1", json!({"v": 3})).await.unwrap();
+        assert_eq!(reopened.current_revision(), rev_after_first_session + 1);
+        assert_eq!(reopened.get("svc-a", "k1").await.unwrap(), json!({"v": 3}));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

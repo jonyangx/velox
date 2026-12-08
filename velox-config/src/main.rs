@@ -35,7 +35,8 @@ async fn run() -> anyhow::Result<()> {
     let cache_ttl = std::time::Duration::from_secs(cfg.cache.ttl_secs);
     let store = Arc::new(Store::open(&cfg.storage.data_dir, cache_ttl)?);
 
-    let app = api::router(store, cfg.max_concurrent_requests());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let app = api::router_with_shutdown(store, cfg.max_concurrent_requests(), shutdown_rx);
     let addr: SocketAddr = cfg
         .server
         .addr
@@ -52,12 +53,13 @@ async fn run() -> anyhow::Result<()> {
     );
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown_tx))
         .await?;
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(shutdown_tx: tokio::sync::watch::Sender<bool>) {
     let _ = tokio::signal::ctrl_c().await;
     info!("shutdown signal received");
+    let _ = shutdown_tx.send(true);
 }
