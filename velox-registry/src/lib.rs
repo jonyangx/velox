@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::info;
+use velox_common::{AuthGuard, AuthScope};
 
 use crate::config::Config;
 use crate::registry::{now_epoch, Registry, RestoreStats};
@@ -185,11 +186,15 @@ pub async fn run() -> anyhow::Result<()> {
     });
 
     // 7. bind（恢复完成后才接客，FR-3）
-    let app = api::router(Arc::new(api::AppState {
-        registry: Arc::clone(&registry),
-        store: store.clone(),
-        shutdown: shutdown_rx,
-    }));
+    let auth_guard = AuthGuard::from_config(&cfg.auth, AuthScope::WriteOnly);
+    let app = api::router_with_auth(
+        Arc::new(api::AppState {
+            registry: Arc::clone(&registry),
+            store: store.clone(),
+            shutdown: shutdown_rx,
+        }),
+        auth_guard,
+    );
     let addr: std::net::SocketAddr = cfg
         .server
         .addr
@@ -201,6 +206,7 @@ pub async fn run() -> anyhow::Result<()> {
         addr = %addr,
         heartbeat_ttl_secs = cfg.registry.heartbeat_ttl_secs,
         sweep_interval_secs = cfg.registry.sweep_interval_secs,
+        auth_enabled = cfg.auth.enabled,
         "velox-registry started"
     );
 

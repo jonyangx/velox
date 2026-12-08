@@ -256,6 +256,7 @@ async fn tc2_1_disabled_zero_traffic_and_enabled_live_hot_reload() {
             watch_timeout_secs: 5,
             watch_backoff_base_ms: 50,
             watch_backoff_max_ms: 200,
+            auth_token: String::new(),
         };
         let mesh =
             spawn_mesh_with_config_center(registry.base_url(), protection, disabled_cfg).await;
@@ -299,6 +300,7 @@ async fn tc2_1_disabled_zero_traffic_and_enabled_live_hot_reload() {
         watch_timeout_secs: 5,
         watch_backoff_base_ms: 50,
         watch_backoff_max_ms: 200,
+        auth_token: String::new(),
     };
     let mesh = spawn_mesh_with_config_center(registry.base_url(), protection, enabled_cfg).await;
 
@@ -398,6 +400,7 @@ async fn tc2_2_invalid_remote_policy_rejected_and_delete_falls_back_to_local() {
         watch_timeout_secs: 5,
         watch_backoff_base_ms: 50,
         watch_backoff_max_ms: 200,
+        auth_token: String::new(),
     };
     let mesh = spawn_mesh_with_config_center(registry.base_url(), protection, cfg_center).await;
 
@@ -573,6 +576,7 @@ async fn tc2_3_config_center_outage_degrade_recovery_and_graceful_shutdown() {
         watch_timeout_secs: 2,
         watch_backoff_base_ms: 50,
         watch_backoff_max_ms: 200,
+        auth_token: String::new(),
     };
     let mut mesh = spawn_mesh_with_config_center(registry.base_url(), protection, cfg_center).await;
 

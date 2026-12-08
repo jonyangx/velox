@@ -1419,3 +1419,316 @@ async fn c8_config_history_rollback_persistence_and_watch_graceful_shutdown() {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 }
+
+// ============================================================================
+// C9：API Token 鉴权（WriteOnly / protect_reads / 多 Token 轮换 / fail-fast，TC-4.1）
+// ============================================================================
+
+async fn spawn_in_process_config_with_auth(
+    store: Arc<Store>,
+    max_concurrent: usize,
+    auth: velox_common::AuthGuard,
+) -> (String, watch::Sender<bool>, oneshot::Sender<()>) {
+    let (watch_shutdown_tx, watch_shutdown_rx) = watch::channel(false);
+    let app = api::router_with_shutdown_and_auth(store, max_concurrent, watch_shutdown_rx, auth);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind 127.0.0.1:0 失败");
+    let addr = listener.local_addr().expect("读取 local_addr 失败");
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    (format!("http://{addr}"), watch_shutdown_tx, tx)
+}
+
+async fn assert_unauthorized(resp: reqwest::Response, label: &str) {
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "{label} 应返回 401"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer"),
+        "{label} 应返回 WWW-Authenticate: Bearer"
+    );
+    assert!(
+        resp.headers()
+            .get(velox_common::trace::TRACEPARENT_HEADER)
+            .is_some(),
+        "{label} 401 响应应回写 traceparent"
+    );
+    assert!(
+        resp.headers()
+            .get(velox_common::trace::REQUEST_ID_HEADER)
+            .is_some(),
+        "{label} 401 响应应回写 x-request-id"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["code"], "unauthorized",
+        "{label} 错误码应为 unauthorized：{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c9_api_token_auth_write_only_protect_reads_and_fail_fast() {
+    init_test_tracing();
+    let client = http_client();
+
+    // 模式 A：WriteOnly（tokens = ["cfg-old", "cfg-new"], protect_reads = false）
+    let dir_a = TempDirGuard::new("velox-config-e2e-c9-a").unwrap();
+    let store_a = Arc::new(Store::open(dir_a.path(), Duration::from_secs(60)).unwrap());
+    let auth_a = velox_common::AuthGuard::from_config(
+        &velox_common::AuthConfig {
+            enabled: true,
+            tokens: vec!["cfg-old".to_string(), "cfg-new".to_string()],
+            protect_reads: false,
+        },
+        velox_common::AuthScope::WriteOnly,
+    );
+    let (base_a, watch_tx_a, srv_tx_a) =
+        spawn_in_process_config_with_auth(Arc::clone(&store_a), 10, auth_a).await;
+
+    // 1. 写接口无 Token / 错 Token 均返回 401 unauthorized + WWW-Authenticate: Bearer
+    for (label, resp) in [
+        (
+            "PUT 无 Token",
+            client
+                .put(format!("{base_a}/api/v1/config/ns/k"))
+                .json(&json!("v0"))
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "PUT 错 Token (Bearer)",
+            client
+                .put(format!("{base_a}/api/v1/config/ns/k"))
+                .header("authorization", "Bearer wrong-token")
+                .json(&json!("v0"))
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "DELETE 无 Token",
+            client
+                .delete(format!("{base_a}/api/v1/config/ns/k"))
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "DELETE 错 Token (X-Velox-Token)",
+            client
+                .delete(format!("{base_a}/api/v1/config/ns/k"))
+                .header(velox_common::auth::VELOX_TOKEN_HEADER, "wrong-token")
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "POST rollback 无 Token",
+            client
+                .post(format!("{base_a}/api/v1/config/ns/k/rollback"))
+                .json(&json!({ "revision": 1 }))
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "POST rollback 错 Token",
+            client
+                .post(format!("{base_a}/api/v1/config/ns/k/rollback"))
+                .header("authorization", "Bearer nope")
+                .json(&json!({ "revision": 1 }))
+                .send()
+                .await
+                .unwrap(),
+        ),
+    ] {
+        assert_unauthorized(resp, label).await;
+    }
+
+    // 2. 只读接口与 /metrics、/healthz 无需 Token 均返回 200
+    for path in [
+        "/api/v1/config",
+        "/api/v1/config/watch",
+        "/metrics",
+        "/healthz",
+    ] {
+        let resp = client.get(format!("{base_a}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "WriteOnly 模式下 {path} 无需 Token 应返回 200"
+        );
+    }
+
+    // 3. Bearer cfg-old 写入、X-Velox-Token: cfg-new 更新/回滚/删除均返回 200
+    let put_old = client
+        .put(format!("{base_a}/api/v1/config/ns/k"))
+        .header("authorization", "Bearer cfg-old")
+        .json(&json!("v1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_old.status(), StatusCode::OK);
+
+    let hist_v1: Value = client
+        .get(format!("{base_a}/api/v1/config/ns/k/history?limit=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_v1 = hist_v1["history"][0]["revision"].as_u64().unwrap();
+
+    let put_new = client
+        .put(format!("{base_a}/api/v1/config/ns/k"))
+        .header(velox_common::auth::VELOX_TOKEN_HEADER, "cfg-new")
+        .json(&json!("v2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_new.status(), StatusCode::OK);
+
+    let rb_new = client
+        .post(format!("{base_a}/api/v1/config/ns/k/rollback"))
+        .header(velox_common::auth::VELOX_TOKEN_HEADER, "cfg-new")
+        .json(&json!({ "revision": rev_v1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_new.status(), StatusCode::OK);
+    assert_eq!(
+        client
+            .get(format!("{base_a}/api/v1/config/ns/k"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!("v1")
+    );
+
+    let del_new = client
+        .delete(format!("{base_a}/api/v1/config/ns/k"))
+        .header(velox_common::auth::VELOX_TOKEN_HEADER, "cfg-new")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_new.status(), StatusCode::OK);
+
+    // 验证未授权 401 记入 HTTP RED 4xx 指标且不污染并发限流 429 计数
+    let metrics_a = client
+        .get(format!("{base_a}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        parse_prom_u64(&metrics_a, "velox_config_rate_limited_total"),
+        Some(0),
+        "未授权请求不得污染 429 计数：\n{metrics_a}"
+    );
+    assert!(
+        metrics_a.contains("status_class=\"4xx\""),
+        "401 应记入 HTTP RED 4xx 指标：\n{metrics_a}"
+    );
+
+    let _ = watch_tx_a.send(true);
+    let _ = srv_tx_a.send(());
+
+    // 模式 B：protect_reads = true（保护除 /healthz 外的全部只读与 /metrics）
+    let dir_b = TempDirGuard::new("velox-config-e2e-c9-b").unwrap();
+    let store_b = Arc::new(Store::open(dir_b.path(), Duration::from_secs(60)).unwrap());
+    let auth_b = velox_common::AuthGuard::from_config(
+        &velox_common::AuthConfig {
+            enabled: true,
+            tokens: vec!["cfg-old".to_string(), "cfg-new".to_string()],
+            protect_reads: true,
+        },
+        velox_common::AuthScope::WriteOnly,
+    );
+    let (base_b, watch_tx_b, srv_tx_b) =
+        spawn_in_process_config_with_auth(Arc::clone(&store_b), 10, auth_b).await;
+
+    assert_unauthorized(
+        client
+            .get(format!("{base_b}/api/v1/config"))
+            .send()
+            .await
+            .unwrap(),
+        "protect_reads GET /api/v1/config 无 Token",
+    )
+    .await;
+    assert_unauthorized(
+        client
+            .get(format!("{base_b}/metrics"))
+            .send()
+            .await
+            .unwrap(),
+        "protect_reads GET /metrics 无 Token",
+    )
+    .await;
+
+    let ok_cfg = client
+        .get(format!("{base_b}/api/v1/config"))
+        .header("authorization", "Bearer cfg-old")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_cfg.status(), StatusCode::OK);
+
+    let ok_metrics = client
+        .get(format!("{base_b}/metrics"))
+        .header(velox_common::auth::VELOX_TOKEN_HEADER, "cfg-new")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_metrics.status(), StatusCode::OK);
+
+    // /healthz 始终豁免鉴权
+    let ok_health = client
+        .get(format!("{base_b}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_health.status(), StatusCode::OK);
+
+    let _ = watch_tx_b.send(true);
+    let _ = srv_tx_b.send(());
+
+    // 子进程 fail-fast：VELOX_CONFIG__AUTH__ENABLED=true 且无 tokens 时非零退出
+    let bin = env!("CARGO_BIN_EXE_velox-config");
+    let out_fail = Command::new(bin)
+        .env("VELOX_CONFIG__AUTH__ENABLED", "true")
+        .env_remove("VELOX_CONFIG__AUTH__TOKENS")
+        .env_remove("VELOX_CONFIG__AUTH__PROTECT_READS")
+        .env_remove("VELOX_CONFIG__LOG__LEVEL")
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("执行 velox-config 失败");
+    assert!(
+        !out_fail.status.success(),
+        "auth.enabled=true 且无 tokens 时应 fail-fast 非零退出"
+    );
+    let stderr = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(
+        stderr.contains("auth.tokens"),
+        "stderr 应包含可读错误原因：{stderr}"
+    );
+}

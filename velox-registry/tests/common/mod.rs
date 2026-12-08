@@ -36,6 +36,7 @@ pub fn config(data_dir: &str, enabled: bool, ttl_secs: u64, flush_secs: u64) -> 
             data_dir: data_dir.to_string(),
             flush_interval_secs: flush_secs,
         },
+        auth: velox_common::AuthConfig::default(),
         log: velox_common::LogConfig::default(),
         log_level: velox_common::ResolvedLevel::default(),
     }

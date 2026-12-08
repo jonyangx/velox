@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tracing::info;
+use velox_common::{AuthGuard, AuthScope};
 
 use velox_config::api;
 use velox_config::config::Config;
@@ -36,7 +37,9 @@ async fn run() -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&cfg.storage.data_dir, cache_ttl)?);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let app = api::router_with_shutdown(store, cfg.max_concurrent_requests(), shutdown_rx);
+    let auth = AuthGuard::from_config(&cfg.auth, AuthScope::WriteOnly);
+    let app =
+        api::router_with_shutdown_and_auth(store, cfg.max_concurrent_requests(), shutdown_rx, auth);
     let addr: SocketAddr = cfg
         .server
         .addr
@@ -49,6 +52,7 @@ async fn run() -> anyhow::Result<()> {
         data_dir = %cfg.storage.data_dir,
         max_concurrent_requests = cfg.max_concurrent_requests(), // NFR-2 / AC-5、AC-7
         cache_ttl_secs = cfg.cache.ttl_secs,
+        auth_enabled = cfg.auth.enabled,
         "velox-config started"
     );
 

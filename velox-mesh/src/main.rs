@@ -11,7 +11,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use tracing::info;
+use velox_common::{AuthGuard, AuthScope};
 
 use velox_mesh::{
     api,
@@ -29,6 +31,25 @@ fn main() -> anyhow::Result<()> {
         .block_on(run())
 }
 
+fn build_control_client(
+    connect_timeout: Duration,
+    timeout: Duration,
+    auth_token: &str,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout);
+    if !auth_token.is_empty() {
+        let mut headers = HeaderMap::new();
+        let mut val = HeaderValue::from_str(&format!("Bearer {auth_token}"))
+            .map_err(|_| anyhow::anyhow!("控制面 auth_token 包含非法 HTTP Header 字符"))?;
+        val.set_sensitive(true);
+        headers.insert(AUTHORIZATION, val);
+        builder = builder.default_headers(headers);
+    }
+    Ok(builder.build()?)
+}
+
 async fn run() -> anyhow::Result<()> {
     let cfg = Config::load(std::env::args().nth(1).as_deref())?;
 
@@ -42,11 +63,12 @@ async fn run() -> anyhow::Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("日志初始化任务失败：{e}"))??;
 
-    // 控制面 client：registry 拉取，短超时快速失败走降级
-    let control_http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(5))
-        .build()?;
+    // 控制面 client：registry 拉取，短超时快速失败走降级；配置了 auth_token 时自动附带 Bearer 头
+    let control_http = build_control_client(
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+        &cfg.registry.auth_token,
+    )?;
     // 数据面 client：代理转发（legacy h1 通道；既有构建参数逐字节不动，FR-13）
     let proxy_http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(cfg.proxy.connect_timeout_secs))
@@ -107,10 +129,11 @@ async fn run() -> anyhow::Result<()> {
     let discovery_task = match cfg.registry.discovery_mode {
         DiscoveryMode::Watch => {
             // watch 专用 client：超时 = watch_timeout_secs + 10s，防止 5s 短超时误掐断长轮询
-            let watch_http = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(cfg.registry.watch_timeout_secs + 10))
-                .build()?;
+            let watch_http = build_control_client(
+                Duration::from_secs(3),
+                Duration::from_secs(cfg.registry.watch_timeout_secs + 10),
+                &cfg.registry.auth_token,
+            )?;
             let opts = WatchOptions {
                 timeout: Duration::from_secs(cfg.registry.watch_timeout_secs),
                 backoff_base: Duration::from_millis(cfg.registry.watch_backoff_base_ms),
@@ -137,12 +160,11 @@ async fn run() -> anyhow::Result<()> {
 
     // 后台动态治理策略 Watch 任务（008）：仅 config_center.enabled=true 时创建独立长超时 client 并启动
     let config_watch_task = if cfg.config_center.enabled {
-        let config_watch_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(
-                cfg.config_center.watch_timeout_secs + 10,
-            ))
-            .build()?;
+        let config_watch_http = build_control_client(
+            Duration::from_secs(3),
+            Duration::from_secs(cfg.config_center.watch_timeout_secs + 10),
+            &cfg.config_center.auth_token,
+        )?;
         Some(tokio::spawn(policy_sync::run_config_watcher(
             cfg.config_center.clone(),
             config_watch_http,
@@ -154,7 +176,8 @@ async fn run() -> anyhow::Result<()> {
         None
     };
 
-    let admin_app = api::admin_router(Arc::clone(&rt));
+    let admin_guard = AuthGuard::from_config(&cfg.auth, AuthScope::AllExceptHealthz);
+    let admin_app = api::admin_router_with_auth(Arc::clone(&rt), admin_guard);
 
     let inbound_addr: SocketAddr = cfg
         .server
@@ -178,6 +201,7 @@ async fn run() -> anyhow::Result<()> {
         poll_secs = cfg.registry.poll_secs,
         lb_strategy = ?cfg.load_balancer.strategy,
         config_center_enabled = cfg.config_center.enabled,
+        admin_auth_enabled = cfg.auth.enabled,
         "velox-mesh started (per-host daemon)"
     );
 

@@ -13,6 +13,7 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use velox_common::metrics::{status_class, MetricsRegistry};
+use velox_common::AuthGuard;
 
 use crate::error::AppError;
 use crate::limit::{self, ConcurrencyLimit};
@@ -70,11 +71,28 @@ where
 }
 
 /// 为路由附加可观测性能力：在限流层之外注册 `GET /metrics`（与 `/healthz` 同级豁免 429），
-/// 并挂载 HTTP RED 指标中间件与 W3C `traceparent` / `x-request-id` 中间件。
+/// 并挂载 HTTP RED 指标中间件与 W3C `traceparent` / `x-request-id` 中间件（默认关闭鉴权）。
 pub fn with_observability<S>(
     routes: Router<S>,
     store: &Arc<Store>,
     limit: ConcurrencyLimit,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    with_observability_and_auth(routes, store, limit, AuthGuard::disabled())
+}
+
+/// 内部装配：在限流层之外注册 `GET /metrics`，并按“鉴权 → HTTP RED 指标 → trace 中间件（最外层）”
+/// 叠层，确保：
+/// - 未授权请求在进入 `limit_routes` 之前直接 401，不消耗并发信号量、不污染 429 计数；
+/// - `protect_reads = true` 时 `/metrics` 同样受鉴权保护，`/healthz` 始终豁免；
+/// - 401 响应仍携带 `traceparent`/`x-request-id` 并记入 HTTP RED `4xx` 指标。
+fn with_observability_and_auth<S>(
+    routes: Router<S>,
+    store: &Arc<Store>,
+    limit: ConcurrencyLimit,
+    auth: AuthGuard,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -122,6 +140,9 @@ where
             }),
         )
         .layer(Extension(Arc::clone(&metrics)))
+        .layer(middleware::from_fn(move |req, next| {
+            velox_common::auth::auth_middleware(auth.clone(), req, next)
+        }))
         .layer(middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,
@@ -139,24 +160,51 @@ pub fn router(store: Arc<Store>, max_concurrent_requests: usize) -> Router {
         .layer(Extension(Arc::new(shutdown_tx)))
 }
 
-/// 带优雅关停通道的生产路由装配（关停时立即唤醒全部挂起中的 watch 请求）。
+/// 带优雅关停通道的生产路由装配（关停时立即唤醒全部挂起中的 watch 请求）；默认关闭鉴权。
 pub fn router_with_shutdown(
     store: Arc<Store>,
     max_concurrent_requests: usize,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Router {
-    router_with_limit_and_shutdown(
+    router_with_shutdown_and_auth(
         store,
-        ConcurrencyLimit::new(max_concurrent_requests),
+        max_concurrent_requests,
         shutdown,
+        AuthGuard::disabled(),
     )
 }
 
-/// 暴露并发限流句柄的路由装配（供隔离 E2E 共享同一限流池做确定性饱和测试）。
+/// 带优雅关停通道与 API Token 鉴权的生产路由装配。
+///
+/// 叠层顺序（由内到外）：`limit_routes` → `auth_middleware` → HTTP RED 指标与 `trace_middleware`。
+pub fn router_with_shutdown_and_auth(
+    store: Arc<Store>,
+    max_concurrent_requests: usize,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    auth: AuthGuard,
+) -> Router {
+    router_with_limit_shutdown_and_auth(
+        store,
+        ConcurrencyLimit::new(max_concurrent_requests),
+        shutdown,
+        auth,
+    )
+}
+
+/// 暴露并发限流句柄的路由装配（供隔离 E2E 共享同一限流池做确定性饱和测试）；默认关闭鉴权。
 pub fn router_with_limit_and_shutdown(
     store: Arc<Store>,
     limit: ConcurrencyLimit,
     shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Router {
+    router_with_limit_shutdown_and_auth(store, limit, shutdown, AuthGuard::disabled())
+}
+
+fn router_with_limit_shutdown_and_auth(
+    store: Arc<Store>,
+    limit: ConcurrencyLimit,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    auth: AuthGuard,
 ) -> Router {
     let routes = limit_routes(
         limit.clone(),
@@ -176,7 +224,7 @@ pub fn router_with_limit_and_shutdown(
     .route("/api/v1/config/watch", get(watch)) // 独立于短请求并发限流池
     .route("/healthz", get(healthz)); // 豁免限流（Q1 默认方案）
 
-    with_observability(routes, &store, limit)
+    with_observability_and_auth(routes, &store, limit, auth)
         .layer(Extension(ShutdownSignal(shutdown)))
         .with_state(store)
 }
@@ -594,5 +642,83 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         let body = body_json(res).await;
         assert_eq!(body["code"], "invalid_namespace");
+    }
+
+    /// 009-control-plane-auth：验证叠层顺序——`auth_middleware` 置于 `limit_routes` 之外、
+    /// `http_metrics_middleware` 与 `trace_middleware` 之内：
+    /// 未授权请求直接 401，不消耗并发信号量、不污染 429 计数，且 401 携带 `traceparent`/`x-request-id` 并记入 `4xx` 指标。
+    #[tokio::test]
+    async fn auth_layer_runs_outside_limit_and_inside_observability() {
+        let store = Arc::new(temp_store());
+        let limit = ConcurrencyLimit::new(1);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let auth = AuthGuard::from_config(
+            &velox_common::AuthConfig {
+                enabled: true,
+                tokens: vec!["tok-1".to_string()],
+                protect_reads: false,
+            },
+            velox_common::AuthScope::WriteOnly,
+        );
+        let app = router_with_limit_shutdown_and_auth(store, limit.clone(), shutdown_rx, auth);
+
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/config/ns-a/k1")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{\"v\":1}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            res.headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+        assert!(
+            res.headers()
+                .get(velox_common::trace::TRACEPARENT_HEADER)
+                .is_some(),
+            "401 响应应携带 traceparent"
+        );
+        assert!(
+            res.headers()
+                .get(velox_common::trace::REQUEST_ID_HEADER)
+                .is_some(),
+            "401 响应应携带 x-request-id"
+        );
+        let body = body_json(res).await;
+        assert_eq!(body["code"], "unauthorized");
+        assert_eq!(limit.rejected_total(), 0, "未授权 401 不得污染 429 计数");
+
+        let metrics_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/metrics")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics_res.status(), StatusCode::OK);
+        let metrics_text = String::from_utf8(
+            axum::body::to_bytes(metrics_res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            metrics_text.contains(
+                "velox_config_http_requests_total{endpoint=\"item\",status_class=\"4xx\"} 1"
+            ),
+            "401 应记入 HTTP RED 4xx 指标：\n{metrics_text}"
+        );
     }
 }

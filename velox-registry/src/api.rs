@@ -20,6 +20,7 @@ use serde_json::json;
 use uuid::Uuid;
 use velox_common::metrics::{status_class, MetricsRegistry};
 use velox_common::trace::trace_middleware;
+use velox_common::AuthGuard;
 
 use crate::error::AppError;
 use crate::registry::{InstanceView, Registry};
@@ -55,6 +56,10 @@ pub struct AppState {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
+    router_with_auth(state, AuthGuard::disabled())
+}
+
+pub fn router_with_auth(state: Arc<AppState>, auth: AuthGuard) -> Router {
     let metrics = MetricsRegistry::new();
     metrics.set_gauge(METRIC_WATCH_ACTIVE, METRIC_WATCH_ACTIVE_HELP, &[], 0);
     metrics.inc_counter(
@@ -115,6 +120,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/registry/watch", get(watch))
         .with_state(state)
         .layer(Extension(Arc::clone(&metrics)))
+        .layer(axum::middleware::from_fn(move |req, next| {
+            velox_common::auth::auth_middleware(auth.clone(), req, next)
+        }))
         .layer(axum::middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,

@@ -1,10 +1,11 @@
 //! 配置加载：TOML 文件（可选）+ 环境变量覆盖（`VELOX_MESH__<SECTION>__<FIELD>`）。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use velox_common::{LogConfig, ResolvedLevel};
+use velox_common::{AuthConfig, LogConfig, ResolvedLevel};
 
 /// `VELOX_MESH__PLUGINS__VERSIONS__<NAME>` 前缀（env 版本声明逐键覆盖，002 §4.8.2）。
 const ENV_VERSIONS_PREFIX: &str = "VELOX_MESH__PLUGINS__VERSIONS__";
@@ -23,6 +24,8 @@ pub struct Config {
     pub protection: ProtectionConfig,
     /// 动态治理策略配置中心订阅配置节（FR-1，008；默认关闭）
     pub config_center: ConfigCenterConfig,
+    /// 管理面 API Token 鉴权配置节（009；默认关闭，零回归）
+    pub auth: AuthConfig,
 
     /// 日志配置（addlog）：目录/等级；`log_level` 为 load 末尾解析的生效等级
     /// 与来源（不参与 TOML 反序列化，由 resolve_level 填充）。
@@ -79,7 +82,7 @@ impl FromStr for DiscoveryMode {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct RegistryConfig {
     pub endpoint: String,
@@ -88,6 +91,23 @@ pub struct RegistryConfig {
     pub watch_timeout_secs: u64,
     pub watch_backoff_base_ms: u64,
     pub watch_backoff_max_ms: u64,
+    /// 调用注册中心控制面时可选附带的 Bearer Token（空串 = 不附带；严禁日志泄露）
+    pub auth_token: String,
+}
+
+/// 凭据脱敏 `Debug`：严禁把 `auth_token` 原文输出至日志或错误堆栈。
+impl fmt::Debug for RegistryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryConfig")
+            .field("endpoint", &self.endpoint)
+            .field("poll_secs", &self.poll_secs)
+            .field("discovery_mode", &self.discovery_mode)
+            .field("watch_timeout_secs", &self.watch_timeout_secs)
+            .field("watch_backoff_base_ms", &self.watch_backoff_base_ms)
+            .field("watch_backoff_max_ms", &self.watch_backoff_max_ms)
+            .field("auth_token_set", &!self.auth_token.is_empty())
+            .finish()
+    }
 }
 
 impl Default for RegistryConfig {
@@ -99,6 +119,7 @@ impl Default for RegistryConfig {
             watch_timeout_secs: 30,
             watch_backoff_base_ms: 500,
             watch_backoff_max_ms: 8000,
+            auth_token: String::new(),
         }
     }
 }
@@ -135,7 +156,7 @@ impl RegistryConfig {
 }
 
 /// 配置中心动态治理策略订阅配置节（`[config_center]`，008 FR-1；默认关闭）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct ConfigCenterConfig {
     pub enabled: bool,
@@ -145,6 +166,24 @@ pub struct ConfigCenterConfig {
     pub watch_timeout_secs: u64,
     pub watch_backoff_base_ms: u64,
     pub watch_backoff_max_ms: u64,
+    /// 调用配置中心控制面时可选附带的 Bearer Token（空串 = 不附带；严禁日志泄露）
+    pub auth_token: String,
+}
+
+/// 凭据脱敏 `Debug`：严禁把 `auth_token` 原文输出至日志或错误堆栈。
+impl fmt::Debug for ConfigCenterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigCenterConfig")
+            .field("enabled", &self.enabled)
+            .field("endpoint", &self.endpoint)
+            .field("namespace", &self.namespace)
+            .field("policy_key", &self.policy_key)
+            .field("watch_timeout_secs", &self.watch_timeout_secs)
+            .field("watch_backoff_base_ms", &self.watch_backoff_base_ms)
+            .field("watch_backoff_max_ms", &self.watch_backoff_max_ms)
+            .field("auth_token_set", &!self.auth_token.is_empty())
+            .finish()
+    }
 }
 
 impl Default for ConfigCenterConfig {
@@ -157,6 +196,7 @@ impl Default for ConfigCenterConfig {
             watch_timeout_secs: 30,
             watch_backoff_base_ms: 500,
             watch_backoff_max_ms: 8000,
+            auth_token: String::new(),
         }
     }
 }
@@ -920,6 +960,10 @@ impl Config {
         if let Err(msg) = cfg.config_center.validate() {
             return Err(anyhow::anyhow!("config_center 配置非法：{msg}"));
         }
+        // 009 管理面鉴权配置校验 fail-fast
+        if let Err(msg) = cfg.auth.validate() {
+            return Err(anyhow::anyhow!("auth 配置非法：{msg}"));
+        }
 
         // 日志目录 env 覆盖（沿用非空 env_override 惯例）；level 不经该 helper，
         // 由 resolve_level 直接读 var_os（保留空串语义，见 velox-common log 组件 §4.4）
@@ -952,6 +996,9 @@ impl Config {
         }
         if let Some(v) = get_env("VELOX_MESH__REGISTRY__WATCH_BACKOFF_MAX_MS") {
             self.registry.watch_backoff_max_ms = parse_env("REGISTRY__WATCH_BACKOFF_MAX_MS", &v)?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__REGISTRY__AUTH_TOKEN") {
+            self.registry.auth_token = v;
         }
 
         if let Some(v) = get_env("VELOX_MESH__LOAD_BALANCER__STRATEGY") {
@@ -1106,6 +1153,13 @@ impl Config {
             self.config_center.watch_backoff_max_ms =
                 parse_env("CONFIG_CENTER__WATCH_BACKOFF_MAX_MS", &v)?;
         }
+        if let Some(v) = get_env("VELOX_MESH__CONFIG_CENTER__AUTH_TOKEN") {
+            self.config_center.auth_token = v;
+        }
+
+        // 009 管理面 API Token 鉴权 env 覆盖（VELOX_MESH__AUTH__{ENABLED,TOKENS,PROTECT_READS}）
+        velox_common::auth::apply_auth_env_with(&mut self.auth, "MESH", &mut get_env)
+            .map_err(|msg| anyhow::anyhow!("auth 配置非法：{msg}"))?;
 
         Ok(())
     }
@@ -1985,5 +2039,81 @@ watch_backoff_max_ms = 4000
         .unwrap();
         let err = invalid.validate().unwrap_err();
         assert!(err.contains("failure_rate_threshold"), "{err}");
+    }
+
+    // —— 009：控制面与管理面鉴权默认值、脱敏 Debug、ENV 覆盖与 fail-fast ——
+
+    #[test]
+    fn auth_defaults_redacted_debug_env_and_fail_fast() {
+        // 默认关闭，零回归
+        let cfg = Config::load(None).unwrap();
+        assert!(!cfg.auth.enabled);
+        assert!(cfg.auth.tokens.is_empty());
+        assert!(!cfg.auth.protect_reads);
+        assert!(cfg.registry.auth_token.is_empty());
+        assert!(cfg.config_center.auth_token.is_empty());
+
+        let reg_unset_dbg = format!("{:?}", cfg.registry);
+        assert!(
+            reg_unset_dbg.contains("auth_token_set: false"),
+            "{reg_unset_dbg}"
+        );
+        let cc_unset_dbg = format!("{:?}", cfg.config_center);
+        assert!(
+            cc_unset_dbg.contains("auth_token_set: false"),
+            "{cc_unset_dbg}"
+        );
+
+        // auth.enabled=true 但无 Token 时启动期 fail-fast
+        let err = load_from("[auth]\nenabled = true\n").unwrap_err();
+        assert!(err.contains("auth"), "{err}");
+
+        // 合法 TOML + ENV 覆盖 + 凭据脱敏 Debug（严禁包含任何 Token 原文）
+        let mut cfg = load_from(
+            r#"
+[auth]
+enabled = true
+tokens = ["toml-admin-secret-001"]
+
+[registry]
+auth_token = "toml-reg-secret-002"
+
+[config_center]
+auth_token = "toml-cfg-secret-003"
+"#,
+        )
+        .unwrap();
+        let dbg_toml = format!("{cfg:?}");
+        assert!(dbg_toml.contains("auth_token_set: true"), "{dbg_toml}");
+        assert!(!dbg_toml.contains("toml-admin-secret-001"), "{dbg_toml}");
+        assert!(!dbg_toml.contains("toml-reg-secret-002"), "{dbg_toml}");
+        assert!(!dbg_toml.contains("toml-cfg-secret-003"), "{dbg_toml}");
+
+        let env: BTreeMap<&str, &str> = BTreeMap::from([
+            ("VELOX_MESH__REGISTRY__AUTH_TOKEN", "env-reg-secret-999"),
+            (
+                "VELOX_MESH__CONFIG_CENTER__AUTH_TOKEN",
+                "env-cfg-secret-888",
+            ),
+            ("VELOX_MESH__AUTH__ENABLED", "true"),
+            ("VELOX_MESH__AUTH__TOKENS", "env-adm-1, env-adm-2"),
+            ("VELOX_MESH__AUTH__PROTECT_READS", "true"),
+        ]);
+        cfg.apply_resilience_env_overrides(|k| env.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        cfg.auth.validate().unwrap();
+        assert!(cfg.auth.enabled);
+        assert!(cfg.auth.protect_reads);
+        assert_eq!(cfg.auth.tokens, vec!["env-adm-1", "env-adm-2"]);
+        assert_eq!(cfg.registry.auth_token, "env-reg-secret-999");
+        assert_eq!(cfg.config_center.auth_token, "env-cfg-secret-888");
+
+        let reg_dbg = format!("{:?}", cfg.registry);
+        assert!(reg_dbg.contains("auth_token_set: true"), "{reg_dbg}");
+        assert!(!reg_dbg.contains("env-reg-secret-999"), "{reg_dbg}");
+
+        let cc_dbg = format!("{:?}", cfg.config_center);
+        assert!(cc_dbg.contains("auth_token_set: true"), "{cc_dbg}");
+        assert!(!cc_dbg.contains("env-cfg-secret-888"), "{cc_dbg}");
     }
 }

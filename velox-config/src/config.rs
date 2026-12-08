@@ -1,7 +1,7 @@
 //! 配置加载：TOML 文件（可选）+ 环境变量覆盖（`VELOX_CONFIG__<SECTION>__<FIELD>`）。
 
 use serde::Deserialize;
-use velox_common::{LogConfig, ResolvedLevel};
+use velox_common::{AuthConfig, LogConfig, ResolvedLevel};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -15,6 +15,8 @@ pub struct Config {
     #[serde(skip)]
     pub log_level: ResolvedLevel,
     pub cache: CacheConfig,
+    /// 控制面 API Token 鉴权配置（默认关闭，零回归）
+    pub auth: AuthConfig,
 }
 
 const DEFAULT_MAX_CONCURRENT_REQUESTS: i64 = 10;
@@ -113,6 +115,8 @@ impl Config {
                 anyhow::anyhow!("解析环境变量 VELOX_CONFIG__CACHE__TTL_SECS '{v}' 失败：{e}")
             })?;
         }
+        velox_common::auth::apply_auth_env(&mut cfg.auth, "CONFIG").map_err(anyhow::Error::msg)?;
+        cfg.auth.validate().map_err(anyhow::Error::msg)?;
         cfg.validate()?;
 
         // 日志目录 env 覆盖（沿用非空 env_override 惯例）；level 不经该 helper，
@@ -166,13 +170,30 @@ mod tests {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const ENV_MAX: &str = "VELOX_CONFIG__SERVER__MAX_CONCURRENT_REQUESTS";
+    const ENV_AUTH_ENABLED: &str = "VELOX_CONFIG__AUTH__ENABLED";
+    const ENV_AUTH_TOKENS: &str = "VELOX_CONFIG__AUTH__TOKENS";
+    const ENV_AUTH_PROTECT_READS: &str = "VELOX_CONFIG__AUTH__PROTECT_READS";
 
     /// 统一入口：持锁并清理目标环境变量，保证用例起点确定
     fn with_env_cleaned<F: FnOnce()>(f: F) {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var(ENV_MAX);
+        for key in [
+            ENV_MAX,
+            ENV_AUTH_ENABLED,
+            ENV_AUTH_TOKENS,
+            ENV_AUTH_PROTECT_READS,
+        ] {
+            std::env::remove_var(key);
+        }
         f();
-        std::env::remove_var(ENV_MAX);
+        for key in [
+            ENV_MAX,
+            ENV_AUTH_ENABLED,
+            ENV_AUTH_TOKENS,
+            ENV_AUTH_PROTECT_READS,
+        ] {
+            std::env::remove_var(key);
+        }
     }
 
     fn write_toml(content: &str) -> std::path::PathBuf {
@@ -459,6 +480,39 @@ mod tests {
             assert_eq!(limit.max(), cap);
             let semaphore = tokio::sync::Semaphore::new(cap);
             assert_eq!(semaphore.available_permits(), cap, "容量与配置一致");
+        });
+    }
+
+    /// 009-control-plane-auth：默认关闭，零回归；`auth.enabled=true` 无 Token 时 fail-fast；
+    /// 环境变量 `VELOX_CONFIG__AUTH__*` 覆盖生效。
+    #[test]
+    fn auth_defaults_disabled_and_fail_fast_without_tokens() {
+        with_env_cleaned(|| {
+            // 默认关闭
+            let cfg = Config::load(None).unwrap();
+            assert!(!cfg.auth.enabled);
+            assert!(cfg.auth.tokens.is_empty());
+            assert!(!cfg.auth.protect_reads);
+
+            // TOML 启用但无 Token → fail-fast
+            let path = write_toml("[auth]\nenabled = true\n");
+            let err = Config::load(Some(path.to_str().unwrap()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("auth.tokens"), "实际：{err}");
+
+            // ENV 启用但无 Token → fail-fast
+            std::env::set_var(ENV_AUTH_ENABLED, "true");
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains("auth.tokens"), "实际：{err}");
+
+            // ENV 补充 Token 与 protect_reads → 加载成功
+            std::env::set_var(ENV_AUTH_TOKENS, "tok-a, tok-b");
+            std::env::set_var(ENV_AUTH_PROTECT_READS, "true");
+            let cfg = Config::load(None).unwrap();
+            assert!(cfg.auth.enabled);
+            assert!(cfg.auth.protect_reads);
+            assert_eq!(cfg.auth.tokens, vec!["tok-a", "tok-b"]);
         });
     }
 }

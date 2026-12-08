@@ -32,7 +32,15 @@ pub fn plugin_inbound_router(rt: Arc<MeshRuntime>) -> Router {
 }
 
 /// 管理面路由：运维查询、插件启停（002）、保护态势观测/复位（005）与 Prometheus `/metrics`（006），仅绑定本机地址。
+/// 兼容入口：默认关闭鉴权（零回归），委托 [`admin_router_with_auth`]。
 pub fn admin_router(rt: Arc<MeshRuntime>) -> Router {
+    admin_router_with_auth(rt, velox_common::AuthGuard::disabled())
+}
+
+/// 管理面路由（带统一 API Token 鉴权中间件，009）：
+/// `auth_middleware` 挂在 `mesh_trace_middleware` 之内，确保 401 响应同样携带 `traceparent`/`x-request-id`
+/// 且拒绝日志自动关联 `trace_id`。
+pub fn admin_router_with_auth(rt: Arc<MeshRuntime>, auth: velox_common::AuthGuard) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_handler))
@@ -47,6 +55,9 @@ pub fn admin_router(rt: Arc<MeshRuntime>) -> Router {
             post(protection_reset),
         )
         .with_state(rt)
+        .layer(axum::middleware::from_fn(move |req, next| {
+            velox_common::auth::auth_middleware(auth.clone(), req, next)
+        }))
         .layer(axum::middleware::from_fn(mesh_trace_middleware))
 }
 

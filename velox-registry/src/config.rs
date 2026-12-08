@@ -7,7 +7,7 @@
 //! 路径（无论持久化是否启用），fail fast 优先于静默回落默认值。
 
 use serde::Deserialize;
-use velox_common::{LogConfig, ResolvedLevel};
+use velox_common::{AuthConfig, LogConfig, ResolvedLevel};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -15,6 +15,8 @@ pub struct Config {
     pub server: ServerConfig,
     pub registry: RegistryConfig,
     pub persistence: PersistenceConfig,
+    /// 控制面 API Token 鉴权配置（默认关闭，零回归）
+    pub auth: AuthConfig,
 
     /// 日志配置（addlog）：目录/等级；`log_level` 为 load 末尾解析的生效等级
     /// 与来源（不参与 TOML 反序列化，由 resolve_level 填充）。
@@ -125,6 +127,11 @@ impl Config {
         }
         cfg.validate()?;
 
+        // API Token 鉴权配置 env 覆盖与 fail-fast 校验（009-control-plane-auth）
+        velox_common::auth::apply_auth_env(&mut cfg.auth, "REGISTRY")
+            .map_err(|e| anyhow::anyhow!(e))?;
+        cfg.auth.validate().map_err(|e| anyhow::anyhow!(e))?;
+
         // 日志目录 env 覆盖（沿用非空 env_override 惯例）；level 不经该 helper，
         // 由 resolve_level 直接读 var_os（保留空串语义，见 velox-common log 组件 §4.4）
         if let Some(v) = env_override("VELOX_REGISTRY__LOG__DIR") {
@@ -198,15 +205,27 @@ mod tests {
     const ENV_DATA_DIR: &str = "VELOX_REGISTRY__PERSISTENCE__DATA_DIR";
     const ENV_FLUSH: &str = "VELOX_REGISTRY__PERSISTENCE__FLUSH_INTERVAL_SECS";
     const ENV_TTL: &str = "VELOX_REGISTRY__REGISTRY__HEARTBEAT_TTL_SECS";
+    const ENV_AUTH_ENABLED: &str = "VELOX_REGISTRY__AUTH__ENABLED";
+    const ENV_AUTH_TOKENS: &str = "VELOX_REGISTRY__AUTH__TOKENS";
+    const ENV_AUTH_PROTECT_READS: &str = "VELOX_REGISTRY__AUTH__PROTECT_READS";
 
     /// 统一入口：持锁并清理本测试涉及的环境变量，保证用例起点确定
     fn with_env_cleaned<F: FnOnce()>(f: F) {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for key in [ENV_ENABLED, ENV_DATA_DIR, ENV_FLUSH, ENV_TTL] {
+        let keys = [
+            ENV_ENABLED,
+            ENV_DATA_DIR,
+            ENV_FLUSH,
+            ENV_TTL,
+            ENV_AUTH_ENABLED,
+            ENV_AUTH_TOKENS,
+            ENV_AUTH_PROTECT_READS,
+        ];
+        for key in keys {
             std::env::remove_var(key);
         }
         f();
-        for key in [ENV_ENABLED, ENV_DATA_DIR, ENV_FLUSH, ENV_TTL] {
+        for key in keys {
             std::env::remove_var(key);
         }
     }
@@ -415,6 +434,43 @@ mod tests {
             assert_eq!(cfg.server.addr, "0.0.0.0:8300");
             assert_eq!(cfg.registry.heartbeat_ttl_secs, 30);
             assert_eq!(cfg.registry.sweep_interval_secs, 5);
+            assert!(!cfg.auth.enabled);
+            assert!(cfg.auth.tokens.is_empty());
+            assert!(!cfg.auth.protect_reads);
+        });
+    }
+
+    /// 鉴权默认关闭；`auth.enabled=true` 且无 Token 时（TOML / ENV）均 fail-fast
+    #[test]
+    fn auth_defaults_disabled_and_enabled_without_tokens_fails_fast() {
+        with_env_cleaned(|| {
+            let default_cfg = Config::load(None).unwrap();
+            assert!(!default_cfg.auth.enabled);
+            assert!(default_cfg.auth.tokens.is_empty());
+            assert!(!default_cfg.auth.protect_reads);
+
+            // TOML 启用但未配 tokens → fail-fast
+            let path = write_toml("[auth]\nenabled = true\n");
+            let err = Config::load(Some(path.to_str().unwrap()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("auth.tokens"), "实际：{err}");
+
+            // ENV 启用但无 tokens → fail-fast
+            std::env::set_var(ENV_AUTH_ENABLED, "true");
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains("auth.tokens"), "实际：{err}");
+
+            // ENV 合法配置生效且 Debug 不泄露 Token 原文
+            std::env::set_var(ENV_AUTH_TOKENS, "reg-secret-1, reg-secret-2");
+            std::env::set_var(ENV_AUTH_PROTECT_READS, "true");
+            let cfg = Config::load(None).unwrap();
+            assert!(cfg.auth.enabled);
+            assert!(cfg.auth.protect_reads);
+            assert_eq!(cfg.auth.tokens, vec!["reg-secret-1", "reg-secret-2"]);
+            let dbg = format!("{cfg:?}");
+            assert!(!dbg.contains("reg-secret-1"), "Debug 严禁泄露 Token：{dbg}");
+            assert!(!dbg.contains("reg-secret-2"), "Debug 严禁泄露 Token：{dbg}");
         });
     }
 }
