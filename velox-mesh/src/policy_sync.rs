@@ -263,19 +263,37 @@ pub async fn run_config_watcher(
                             {
                                 Ok(policy) => {
                                     let (base_prot, base_lb) = protection.baseline();
+                                    let (base_zone, base_routing) = protection.routing_baseline();
                                     let eff_prot =
                                         policy.protection.unwrap_or_else(|| base_prot.clone());
-                                    let eff_lb = policy
-                                        .load_balancer
-                                        .map(|lb| lb.strategy)
-                                        .unwrap_or(base_lb);
-                                    protection.reload(eff_prot, eff_lb, rev);
+                                    let (eff_lb, eff_zone) = match policy.load_balancer {
+                                        Some(lb) => {
+                                            let trimmed_zone = lb.preferred_zone.trim();
+                                            let zone = if trimmed_zone.is_empty() {
+                                                base_zone.to_string()
+                                            } else {
+                                                trimmed_zone.to_string()
+                                            };
+                                            (lb.strategy, zone)
+                                        }
+                                        None => (base_lb, base_zone.to_string()),
+                                    };
+                                    let eff_routing =
+                                        policy.routing.unwrap_or_else(|| base_routing.clone());
+                                    protection.reload_with_routing(
+                                        eff_prot,
+                                        eff_lb,
+                                        eff_zone.clone(),
+                                        eff_routing,
+                                        rev,
+                                    );
                                     tracker.record_applied(rev);
                                     tracing::info!(
                                         revision = rev,
                                         namespace = %cfg.namespace,
                                         key = %cfg.policy_key,
                                         lb_strategy = ?eff_lb,
+                                        preferred_zone = %eff_zone,
                                         "已从配置中心热更新治理策略"
                                     );
                                 }

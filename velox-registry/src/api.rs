@@ -113,6 +113,10 @@ pub fn router_with_auth(state: Arc<AppState>, auth: AuthGuard) -> Router {
             put(heartbeat),
         )
         .route(
+            "/api/v1/registry/services/{name}/instances/{id}/status",
+            put(set_status),
+        )
+        .route(
             "/api/v1/registry/services/{name}/instances/{id}",
             delete(deregister),
         )
@@ -158,6 +162,7 @@ fn classify_endpoint(path: &str) -> &'static str {
                 (None, None, None) => "instances",
                 (Some(s), None, None) if !s.is_empty() => "instances",
                 (Some(s), Some("heartbeat"), None) if !s.is_empty() => "heartbeat",
+                (Some(s), Some("status"), None) if !s.is_empty() => "instance_status",
                 _ => "other",
             };
         }
@@ -289,6 +294,36 @@ async fn heartbeat(
         .heartbeat(&service, id)
         .map_err(AppError::Registry)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SetStatusRequest {
+    status: String,
+}
+
+async fn set_status(
+    State(state): State<Arc<AppState>>,
+    Extension(metrics): Extension<Arc<MetricsRegistry>>,
+    Path((service, id)): Path<(String, Uuid)>,
+    Json(req): Json<SetStatusRequest>,
+) -> Result<Json<InstanceView>, AppError> {
+    let draining = match req.status.trim().to_ascii_lowercase().as_str() {
+        "draining" => true,
+        "healthy" => false,
+        _ => {
+            return Err(AppError::InvalidParam(format!(
+                "status={}（仅支持 \"draining\" 或 \"healthy\"）",
+                req.status
+            )));
+        }
+    };
+    let view = state
+        .registry
+        .set_draining(&service, id, draining)
+        .map_err(AppError::Registry)?;
+    // 状态切换成功 ⇒ 写穿落盘（失败 500 persist_failed）
+    persist_after_change(&state, &metrics).await?;
+    Ok(Json(view))
 }
 
 async fn deregister(
@@ -738,8 +773,99 @@ mod tests {
             classify_endpoint("/api/v1/registry/services/order/instances/1234/heartbeat"),
             "heartbeat"
         );
+        assert_eq!(
+            classify_endpoint("/api/v1/registry/services/order/instances/1234/status"),
+            "instance_status"
+        );
         assert_eq!(classify_endpoint("/api/v1/registry/unknown"), "other");
         assert_eq!(classify_endpoint("/"), "other");
+    }
+
+    #[tokio::test]
+    async fn set_status_toggles_draining_and_rejects_invalid_value() {
+        let app = app();
+        let registered = register_instance(&app, "svc-drain", "10.0.0.5", 9005).await;
+        let id = registered["id"].as_str().unwrap().to_string();
+        assert_eq!(registered["status"], "healthy");
+
+        // 合法切换（含大小写与空白容忍）
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/api/v1/registry/services/svc-drain/instances/{id}/status"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({ "status": " DRAINING " })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["status"], "draining");
+        assert_eq!(body["healthy"], false);
+
+        // 非法状态 → 400 invalid_parameter
+        let bad = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/api/v1/registry/services/svc-drain/instances/{id}/status"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({ "status": "bogus" })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400);
+        let bad_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_body["code"], "invalid_parameter");
+
+        // 切回 healthy
+        let back = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/api/v1/registry/services/svc-drain/instances/{id}/status"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({ "status": "healthy" })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(back.status(), 200);
+        let back_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(back.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back_body["status"], "healthy");
+        assert_eq!(back_body["healthy"], true);
     }
 
     fn get_req(uri: &str) -> axum::http::Request<axum::body::Body> {

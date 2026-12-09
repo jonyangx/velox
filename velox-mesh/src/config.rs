@@ -20,6 +20,8 @@ pub struct Config {
     pub plugins: PluginsConfig,
     /// 负载均衡全局默认策略（FR-5/FR-7，005 §4.6；默认 round_robin）
     pub load_balancer: LoadBalancerConfig,
+    /// 声明式元数据灰度路由配置节（010；默认空表，零回归）
+    pub routing: RoutingConfig,
     /// 流量韧性保护配置节（FR-1~FR-4/FR-7，005 §4.6；默认全关闭，支持按服务覆写）
     pub protection: ProtectionConfig,
     /// 动态治理策略配置中心订阅配置节（FR-1，008；默认关闭）
@@ -243,21 +245,25 @@ impl ConfigCenterConfig {
     }
 }
 
-/// 远端 `velox-config` 下发的动态治理策略载荷（008 FR-2/FR-3）。
+/// 远端 `velox-config` 下发的动态治理策略载荷（008 FR-2/FR-3；010 扩展 `routing`）。
 ///
-/// 两个字段均可选；未提供部分由 `policy_sync` 沿用启动期本地基线合并生效。
+/// 全部字段均可选；未提供部分由 `policy_sync` 沿用启动期本地基线合并生效。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct DynamicGovernancePolicy {
     pub load_balancer: Option<LoadBalancerConfig>,
     pub protection: Option<ProtectionConfig>,
+    pub routing: Option<RoutingConfig>,
 }
 
 impl DynamicGovernancePolicy {
-    /// 校验远端治理策略合法性（先校验后切换，008 FR-3）。
+    /// 校验远端治理策略合法性（先校验后切换，008 FR-3 / 010）。
     pub fn validate(&self) -> Result<(), String> {
         if let Some(p) = &self.protection {
             p.validate()?;
+        }
+        if let Some(r) = &self.routing {
+            r.validate()?;
         }
         Ok(())
     }
@@ -292,6 +298,73 @@ impl FromStr for LoadBalancerStrategy {
 #[serde(default)]
 pub struct LoadBalancerConfig {
     pub strategy: LoadBalancerStrategy,
+    /// 同区优先路由目标可用区（空串 = 不启用同区优先，010 AC-2）
+    pub preferred_zone: String,
+}
+
+/// 单条基于请求头的声明式元数据路由规则（010 AC-3）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HeaderRouteRule {
+    pub header: String,
+    pub value: String,
+    pub match_labels: BTreeMap<String, String>,
+}
+
+/// 单服务的声明式路由配置（`[routing.services.<service>]`，010 AC-3）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ServiceRoutingConfig {
+    /// 标签无匹配健康实例时是否回退全量健康实例（默认 true）
+    pub fallback_to_any: bool,
+    /// 请求头匹配规则列表（按声明顺序命中第一条）
+    #[serde(alias = "header_rules")]
+    pub rules: Vec<HeaderRouteRule>,
+}
+
+impl Default for ServiceRoutingConfig {
+    fn default() -> Self {
+        Self {
+            fallback_to_any: true,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// 顶层声明式元数据路由配置节（`[routing]`，010 AC-3）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RoutingConfig {
+    pub services: BTreeMap<String, ServiceRoutingConfig>,
+}
+
+impl RoutingConfig {
+    /// 启动期与热更新前 fail-fast 校验：每条 rule 的 header/value 非空、match_labels 非空且键值均非空。
+    pub fn validate(&self) -> Result<(), String> {
+        for (service, svc_cfg) in &self.services {
+            for (idx, rule) in svc_cfg.rules.iter().enumerate() {
+                let prefix = format!("routing.services.{service}.rules[{idx}]");
+                if rule.header.trim().is_empty() {
+                    return Err(format!("{prefix}.header 不能为空"));
+                }
+                if rule.value.trim().is_empty() {
+                    return Err(format!("{prefix}.value 不能为空"));
+                }
+                if rule.match_labels.is_empty() {
+                    return Err(format!("{prefix}.match_labels 不能为空"));
+                }
+                for (k, v) in &rule.match_labels {
+                    if k.trim().is_empty() {
+                        return Err(format!("{prefix}.match_labels 存在空键名"));
+                    }
+                    if v.trim().is_empty() {
+                        return Err(format!("{prefix}.match_labels['{k}'] 的值不能为空"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 服务级限流配置（FR-1，005 §4.6；默认关闭）。
@@ -964,6 +1037,10 @@ impl Config {
         if let Err(msg) = cfg.auth.validate() {
             return Err(anyhow::anyhow!("auth 配置非法：{msg}"));
         }
+        // 010 声明式元数据路由配置校验 fail-fast
+        if let Err(msg) = cfg.routing.validate() {
+            return Err(anyhow::anyhow!("routing 配置非法：{msg}"));
+        }
 
         // 日志目录 env 覆盖（沿用非空 env_override 惯例）；level 不经该 helper，
         // 由 resolve_level 直接读 var_os（保留空串语义，见 velox-common log 组件 §4.4）
@@ -1005,6 +1082,9 @@ impl Config {
             self.load_balancer.strategy = v
                 .parse()
                 .map_err(|e| anyhow::anyhow!("非法 LOAD_BALANCER__STRATEGY：{e}"))?;
+        }
+        if let Some(v) = get_env("VELOX_MESH__LOAD_BALANCER__PREFERRED_ZONE") {
+            self.load_balancer.preferred_zone = v.trim().to_string();
         }
 
         // protection.default.rate_limit
@@ -2115,5 +2195,151 @@ auth_token = "toml-cfg-secret-003"
         let cc_dbg = format!("{:?}", cfg.config_center);
         assert!(cc_dbg.contains("auth_token_set: true"), "{cc_dbg}");
         assert!(!cc_dbg.contains("env-cfg-secret-888"), "{cc_dbg}");
+    }
+
+    // —— 010：同区优先（preferred_zone）与声明式元数据灰度路由（routing）默认值、ENV 与 fail-fast ——
+
+    #[test]
+    fn routing_and_preferred_zone_defaults_env_and_validation() {
+        // 默认值锚：preferred_zone 空、routing.services 空、ServiceRoutingConfig 默认 fallback_to_any=true
+        let cfg = Config::load(None).unwrap();
+        assert!(cfg.load_balancer.preferred_zone.is_empty());
+        assert!(cfg.routing.services.is_empty());
+        let default_svc_routing = ServiceRoutingConfig::default();
+        assert!(default_svc_routing.fallback_to_any);
+        assert!(default_svc_routing.rules.is_empty());
+
+        // TOML 加载 + ENV 覆盖 preferred_zone
+        let mut cfg = load_from(
+            r#"
+[load_balancer]
+preferred_zone = "az-a"
+
+[routing.services.orders]
+fallback_to_any = false
+
+[[routing.services.orders.rules]]
+header = "x-canary"
+value = "true"
+match_labels = { version = "v2", env = "canary" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.load_balancer.preferred_zone, "az-a");
+        let orders = cfg.routing.services.get("orders").unwrap();
+        assert!(!orders.fallback_to_any);
+        assert_eq!(orders.rules.len(), 1);
+        assert_eq!(orders.rules[0].header, "x-canary");
+        assert_eq!(orders.rules[0].value, "true");
+        assert_eq!(
+            orders.rules[0]
+                .match_labels
+                .get("version")
+                .map(String::as_str),
+            Some("v2")
+        );
+
+        let env: BTreeMap<&str, &str> =
+            BTreeMap::from([("VELOX_MESH__LOAD_BALANCER__PREFERRED_ZONE", "az-b")]);
+        cfg.apply_resilience_env_overrides(|k| env.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        assert_eq!(cfg.load_balancer.preferred_zone, "az-b");
+
+        // RoutingConfig::validate fail-fast：空 header / 空 value / 空 match_labels / 空键 / 空值
+        let err = load_from(
+            r#"
+[[routing.services.svc.rules]]
+header = "  "
+value = "true"
+match_labels = { version = "v2" }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("header"), "{err}");
+
+        let err = load_from(
+            r#"
+[[routing.services.svc.rules]]
+header = "x-canary"
+value = ""
+match_labels = { version = "v2" }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("value"), "{err}");
+
+        let err = load_from(
+            r#"
+[[routing.services.svc.rules]]
+header = "x-canary"
+value = "true"
+match_labels = {}
+"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("match_labels"), "{err}");
+
+        let bad_key_cfg = RoutingConfig {
+            services: BTreeMap::from([(
+                "svc".to_string(),
+                ServiceRoutingConfig {
+                    fallback_to_any: true,
+                    rules: vec![HeaderRouteRule {
+                        header: "x-canary".to_string(),
+                        value: "true".to_string(),
+                        match_labels: BTreeMap::from([(" ".to_string(), "v2".to_string())]),
+                    }],
+                },
+            )]),
+        };
+        assert!(bad_key_cfg.validate().unwrap_err().contains("空键名"));
+
+        let err = load_from(
+            r#"
+[[routing.services.svc.rules]]
+header = "x-canary"
+value = "true"
+match_labels = { version = "  " }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("version"), "{err}");
+
+        // DynamicGovernancePolicy 扩展 routing 校验
+        let valid_dyn: DynamicGovernancePolicy = serde_json::from_str(
+            r#"{
+                "load_balancer": { "preferred_zone": "az-c" },
+                "routing": {
+                    "services": {
+                        "demo": {
+                            "fallback_to_any": false,
+                            "rules": [
+                                { "header": "x-canary", "value": "true", "match_labels": { "version": "v2" } }
+                            ]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        valid_dyn.validate().unwrap();
+        assert_eq!(valid_dyn.load_balancer.unwrap().preferred_zone, "az-c");
+        assert!(!valid_dyn.routing.unwrap().services["demo"].fallback_to_any);
+
+        let invalid_dyn: DynamicGovernancePolicy = serde_json::from_str(
+            r#"{
+                "routing": {
+                    "services": {
+                        "demo": {
+                            "rules": [
+                                { "header": "x-canary", "value": "true", "match_labels": {} }
+                            ]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(invalid_dyn.validate().unwrap_err().contains("match_labels"));
     }
 }

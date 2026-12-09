@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::config::{LoadBalancerStrategy, ProtectionConfig};
+use crate::config::{LoadBalancerStrategy, ProtectionConfig, RoutingConfig, ServiceRoutingConfig};
 use crate::discovery::Endpoint;
 
 pub use circuit_breaker::{
@@ -210,6 +210,8 @@ pub struct ResetResult {
 struct ActivePolicy {
     config: ProtectionConfig,
     lb_default: LoadBalancerStrategy,
+    preferred_zone: String,
+    routing: RoutingConfig,
     source: &'static str,
     revision: Option<u64>,
 }
@@ -221,6 +223,8 @@ struct ActivePolicy {
 pub struct ProtectionManager {
     baseline_config: ProtectionConfig,
     baseline_lb: LoadBalancerStrategy,
+    baseline_preferred_zone: String,
+    baseline_routing: RoutingConfig,
     active: RwLock<ActivePolicy>,
     clock: Arc<dyn Clock>,
     services: RwLock<HashMap<String, Arc<ServiceProtection>>>,
@@ -236,15 +240,52 @@ impl ProtectionManager {
         lb_default: LoadBalancerStrategy,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        Self::with_clock_and_routing(
+            config,
+            lb_default,
+            String::new(),
+            RoutingConfig::default(),
+            clock,
+        )
+    }
+
+    /// 携带同区优先与声明式灰度路由配置的构造入口（010）。
+    pub fn with_routing(
+        config: ProtectionConfig,
+        lb_default: LoadBalancerStrategy,
+        preferred_zone: String,
+        routing: RoutingConfig,
+    ) -> Self {
+        Self::with_clock_and_routing(
+            config,
+            lb_default,
+            preferred_zone,
+            routing,
+            Arc::new(SystemClock),
+        )
+    }
+
+    /// 携带自定义时钟、同区优先与声明式灰度路由配置的完整构造入口（010）。
+    pub fn with_clock_and_routing(
+        config: ProtectionConfig,
+        lb_default: LoadBalancerStrategy,
+        preferred_zone: String,
+        routing: RoutingConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let active = ActivePolicy {
             config: config.clone(),
             lb_default,
+            preferred_zone: preferred_zone.clone(),
+            routing: routing.clone(),
             source: "local",
             revision: None,
         };
         Self {
             baseline_config: config,
             baseline_lb: lb_default,
+            baseline_preferred_zone: preferred_zone,
+            baseline_routing: routing,
             active: RwLock::new(active),
             clock,
             services: RwLock::new(HashMap::new()),
@@ -256,7 +297,7 @@ impl ProtectionManager {
         Self::new(ProtectionConfig::default(), LoadBalancerStrategy::default())
     }
 
-    /// 原子热更新治理策略（由 `policy_sync` 在远端配置校验通过后调用）：
+    /// 原子热更新治理策略（008 向后兼容签名，保留本地路由基线）：
     /// 切换 `active` 为 `config_center` 来源并清空服务缓存，新请求按新策略惰性构建，
     /// 存量请求继续持有旧 `Arc<ServiceProtection>` 安全完成。
     pub fn reload(
@@ -265,12 +306,33 @@ impl ProtectionManager {
         lb_default: LoadBalancerStrategy,
         revision: u64,
     ) {
+        self.reload_with_routing(
+            config,
+            lb_default,
+            self.baseline_preferred_zone.clone(),
+            self.baseline_routing.clone(),
+            revision,
+        );
+    }
+
+    /// 原子热更新治理策略及同区优先 / 声明式路由配置（010，由 `policy_sync` 在远端校验通过后调用）。
+    pub fn reload_with_routing(
+        &self,
+        config: ProtectionConfig,
+        lb_default: LoadBalancerStrategy,
+        preferred_zone: String,
+        routing: RoutingConfig,
+        revision: u64,
+    ) {
         let service_overrides = config.services.len();
+        let routing_services = routing.services.len();
         {
             let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
             *active = ActivePolicy {
                 config,
                 lb_default,
+                preferred_zone: preferred_zone.clone(),
+                routing,
                 source: "config_center",
                 revision: Some(revision),
             };
@@ -281,7 +343,9 @@ impl ProtectionManager {
             policy_source = "config_center",
             policy_revision = revision,
             default_lb_strategy = ?lb_default,
+            preferred_zone = %preferred_zone,
             service_overrides = service_overrides,
+            routing_services = routing_services,
             "protection policy reloaded from config center"
         );
     }
@@ -293,6 +357,8 @@ impl ProtectionManager {
             *active = ActivePolicy {
                 config: self.baseline_config.clone(),
                 lb_default: self.baseline_lb,
+                preferred_zone: self.baseline_preferred_zone.clone(),
+                routing: self.baseline_routing.clone(),
                 source: "local",
                 revision: None,
             };
@@ -302,6 +368,7 @@ impl ProtectionManager {
         tracing::info!(
             policy_source = "local",
             default_lb_strategy = ?self.baseline_lb,
+            preferred_zone = %self.baseline_preferred_zone,
             "protection policy reverted to local baseline"
         );
     }
@@ -315,6 +382,20 @@ impl ProtectionManager {
     /// 返回启动期不可变本地基线（供 `policy_sync` 合并远端仅覆写部分字段的策略）。
     pub fn baseline(&self) -> (&ProtectionConfig, LoadBalancerStrategy) {
         (&self.baseline_config, self.baseline_lb)
+    }
+
+    /// 返回启动期不可变路由基线（`preferred_zone` 与声明式 `RoutingConfig`，010）。
+    pub fn routing_baseline(&self) -> (&str, &RoutingConfig) {
+        (&self.baseline_preferred_zone, &self.baseline_routing)
+    }
+
+    /// 单次短读锁获取当前生效的同区优先配置与指定服务的声明式路由配置（供 `proxy.rs` 使用，010）。
+    pub fn routing_context(&self, service: &str) -> (String, Option<ServiceRoutingConfig>) {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        (
+            active.preferred_zone.clone(),
+            active.routing.services.get(service).cloned(),
+        )
     }
 
     /// 解析指定服务的保护管线（按服务名惰性创建，遵循「服务覆写 > default」合并规则）。
@@ -507,5 +588,67 @@ mod tests {
         assert_eq!(snap2.policy_source, "local");
         assert_eq!(snap2.policy_revision, None);
         assert_eq!(snap2.default_lb_strategy, LoadBalancerStrategy::RoundRobin);
+    }
+
+    #[test]
+    fn reload_with_routing_switches_and_reverts_routing_context() {
+        use crate::config::HeaderRouteRule;
+
+        let base_routing = RoutingConfig {
+            services: BTreeMap::from([(
+                "svc-a".to_string(),
+                ServiceRoutingConfig {
+                    fallback_to_any: true,
+                    rules: vec![HeaderRouteRule {
+                        header: "x-env".to_string(),
+                        value: "base".to_string(),
+                        match_labels: BTreeMap::from([("version".to_string(), "v1".to_string())]),
+                    }],
+                },
+            )]),
+        };
+        let mgr = ProtectionManager::with_routing(
+            ProtectionConfig::default(),
+            LoadBalancerStrategy::RoundRobin,
+            "az-a".to_string(),
+            base_routing,
+        );
+
+        let (zone0, svc0) = mgr.routing_context("svc-a");
+        assert_eq!(zone0, "az-a");
+        assert!(svc0.as_ref().unwrap().fallback_to_any);
+        assert_eq!(svc0.as_ref().unwrap().rules[0].value, "base");
+
+        let remote_routing = RoutingConfig {
+            services: BTreeMap::from([(
+                "svc-a".to_string(),
+                ServiceRoutingConfig {
+                    fallback_to_any: false,
+                    rules: vec![HeaderRouteRule {
+                        header: "x-canary".to_string(),
+                        value: "true".to_string(),
+                        match_labels: BTreeMap::from([("version".to_string(), "v2".to_string())]),
+                    }],
+                },
+            )]),
+        };
+        mgr.reload_with_routing(
+            ProtectionConfig::default(),
+            LoadBalancerStrategy::RoundRobin,
+            "az-b".to_string(),
+            remote_routing,
+            3,
+        );
+
+        let (zone1, svc1) = mgr.routing_context("svc-a");
+        assert_eq!(zone1, "az-b");
+        assert!(!svc1.as_ref().unwrap().fallback_to_any);
+        assert_eq!(svc1.as_ref().unwrap().rules[0].header, "x-canary");
+
+        mgr.reload_local_baseline();
+        let (zone2, svc2) = mgr.routing_context("svc-a");
+        assert_eq!(zone2, "az-a");
+        assert!(svc2.as_ref().unwrap().fallback_to_any);
+        assert_eq!(svc2.as_ref().unwrap().rules[0].value, "base");
     }
 }

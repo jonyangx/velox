@@ -48,6 +48,9 @@ pub struct PersistedInstance {
     pub port: u16,
     pub metadata: HashMap<String, String>,
     pub last_heartbeat_epoch: u64,
+    /// 实例是否处于无损摘流状态（旧版快照缺省为 false，零破坏）
+    #[serde(default)]
+    pub draining: bool,
 }
 
 /// 启动恢复结果（仅启动期同步调用，不在请求路径）。
@@ -194,6 +197,7 @@ mod tests {
                 port: 9000,
                 metadata: HashMap::from([("version".to_string(), "0.1.0".to_string())]),
                 last_heartbeat_epoch: epoch,
+                draining: false,
             }],
         );
         RegistrySnapshot {
@@ -333,6 +337,36 @@ mod tests {
             "串行写完成后 tmp 应已 rename"
         );
         let _ = s_old; // 仅证明旧快照不残留：s_old != s_new 已由上一断言覆盖
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_legacy_snapshot_without_draining_defaults_false() {
+        let dir = temp_dir();
+        let store = SnapshotStore::open(&dir).unwrap();
+        let id = Uuid::new_v4();
+        let legacy = json!({
+            "format_version": FORMAT_VERSION,
+            "saved_at_epoch": 1_737_000_000u64,
+            "services": {
+                "legacy-svc": [{
+                    "id": id,
+                    "address": "10.0.0.9",
+                    "port": 9000,
+                    "metadata": {},
+                    "last_heartbeat_epoch": 1_737_000_000u64
+                }]
+            }
+        });
+        std::fs::write(store.snapshot_path(), legacy.to_string()).unwrap();
+        match store.load() {
+            LoadOutcome::Restored(loaded) => {
+                let inst = &loaded.services["legacy-svc"][0];
+                assert_eq!(inst.id, id);
+                assert!(!inst.draining, "旧版快照缺省 draining 应反序列化为 false");
+            }
+            other => panic!("期望 Restored，实际 {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

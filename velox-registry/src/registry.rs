@@ -29,7 +29,7 @@ pub enum RegistryError {
     ServiceNotFound(String),
 }
 
-/// 实例内部表示（含心跳计时，不对外暴露）。
+/// 实例内部表示（含心跳计时与摘流状态，不对外暴露）。
 /// 内存保持 `Instant`：运行期 TTL 语义与 v0.1 逐字节一致（架构 §4.3/§7 B1）。
 #[derive(Debug)]
 struct Instance {
@@ -37,6 +37,7 @@ struct Instance {
     port: u16,
     metadata: HashMap<String, String>,
     last_heartbeat: Instant,
+    draining: bool,
 }
 
 /// 对外视图（HTTP / mesh 拉取快照 / watch 快照共用此结构）。
@@ -50,6 +51,8 @@ pub struct InstanceView {
     /// 距上次心跳的秒数
     pub seconds_since_heartbeat: u64,
     pub healthy: bool,
+    /// 实例运行态：`"draining"` | `"healthy"` | `"unhealthy"`
+    pub status: &'static str,
 }
 
 /// 领域状态：全局版本号 + 实例表，同锁保护（架构不变量 1）。
@@ -159,6 +162,7 @@ impl Registry {
                             port: p.port,
                             metadata: p.metadata,
                             last_heartbeat,
+                            draining: p.draining,
                         },
                     );
                     stats.instances += 1;
@@ -197,6 +201,7 @@ impl Registry {
             port,
             metadata: metadata.clone(),
             last_heartbeat: Instant::now(),
+            draining: false,
         };
         let mut state = self.state.write().unwrap();
         state
@@ -221,13 +226,14 @@ impl Registry {
             metadata,
             seconds_since_heartbeat: 0,
             healthy: true,
+            status: "healthy",
         }
     }
 
     /// 心跳续约：仅更新内存并置脏（FR-2，永不因落盘失败报错）。
     /// 心跳使 unhealthy→healthy（「复活」）时 version+1 并唤醒 watch（QA-3 定案：
     /// 写锁内一次 `elapsed > ttl` 判断，避免快照内容变化但客户端等满 timeout）；
-    /// 健康内续约不 +1（内容无变化，仅置脏）。
+    /// 健康内续约或处于 `draining` 状态时不 +1、不清除 `draining`（仅置脏续约）。
     pub fn heartbeat(&self, service: &str, id: Uuid) -> Result<(), RegistryError> {
         let mut state = self.state.write().unwrap();
         let instances = state
@@ -240,7 +246,7 @@ impl Registry {
                 service: service.to_string(),
                 instance: id.to_string(),
             })?;
-        let revived = instance.last_heartbeat.elapsed() > self.ttl;
+        let revived = !instance.draining && instance.last_heartbeat.elapsed() > self.ttl;
         instance.last_heartbeat = Instant::now();
         if revived {
             // 复活：健康状态翻转可被 watch 感知，视为内容变化
@@ -249,6 +255,52 @@ impl Registry {
             self.dirty.store(true, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    /// 切换实例无损摘流状态（`draining = true` 立即摘流，`false` 恢复正常健康判定）。
+    /// 状态实际变化时递增 `version`、标脏并通过 `change_tx` 唤醒挂起中的 watch；
+    /// 状态未变化时幂等返回当前视图，不无谓推进版本。
+    pub fn set_draining(
+        &self,
+        service: &str,
+        id: Uuid,
+        draining: bool,
+    ) -> Result<InstanceView, RegistryError> {
+        let mut state = self.state.write().unwrap();
+        let (changed, view) = {
+            let instances = state
+                .services
+                .get_mut(service)
+                .ok_or_else(|| RegistryError::ServiceNotFound(service.to_string()))?;
+            let inst = instances
+                .get_mut(&id)
+                .ok_or_else(|| RegistryError::InstanceNotFound {
+                    service: service.to_string(),
+                    instance: id.to_string(),
+                })?;
+            let changed = inst.draining != draining;
+            if changed {
+                inst.draining = draining;
+            }
+            let view = Self::view(service, id, inst, self.ttl);
+            (changed, view)
+        };
+        if changed {
+            state.version += 1;
+            self.dirty.store(true, Ordering::SeqCst);
+            self.change_tx.send_replace(state.version);
+        }
+        drop(state);
+        if changed {
+            tracing::info!(
+                service,
+                instance = %id,
+                draining,
+                status = view.status,
+                "instance draining status updated"
+            );
+        }
+        Ok(view)
     }
 
     /// 主动注销；最后一个实例移除后连同服务条目一并清理（version+1 / dirty / notify）。
@@ -380,6 +432,7 @@ impl Registry {
                     // Instant → epoch：now − 已流逝秒数（秒精度）
                     last_heartbeat_epoch: now
                         .saturating_sub(inst.last_heartbeat.elapsed().as_secs()),
+                    draining: inst.draining,
                 })
                 .collect();
             list.sort_by(|a, b| (&a.address, a.port, a.id).cmp(&(&b.address, b.port, b.id)));
@@ -415,7 +468,7 @@ impl Registry {
             let mut unhealthy = 0usize;
             for instances in state.services.values() {
                 for inst in instances.values() {
-                    if inst.last_heartbeat.elapsed() <= self.ttl {
+                    if !inst.draining && inst.last_heartbeat.elapsed() <= self.ttl {
                         healthy += 1;
                     } else {
                         unhealthy += 1;
@@ -434,6 +487,14 @@ impl Registry {
 
     fn view(service: &str, id: Uuid, inst: &Instance, ttl: Duration) -> InstanceView {
         let elapsed = inst.last_heartbeat.elapsed();
+        let within_ttl = elapsed <= ttl;
+        let status = if inst.draining {
+            "draining"
+        } else if within_ttl {
+            "healthy"
+        } else {
+            "unhealthy"
+        };
         InstanceView {
             id,
             service: service.to_string(),
@@ -441,7 +502,8 @@ impl Registry {
             port: inst.port,
             metadata: inst.metadata.clone(),
             seconds_since_heartbeat: elapsed.as_secs(),
-            healthy: elapsed <= ttl,
+            healthy: !inst.draining && within_ttl,
+            status,
         }
     }
 }
@@ -524,6 +586,7 @@ mod tests {
             port: 9000,
             metadata: HashMap::new(),
             last_heartbeat_epoch: epoch,
+            draining: false,
         };
         let mut services = BTreeMap::new();
         services.insert("svc".to_string(), vec![mk(now), mk(now - 30), mk(now - 31)]);
@@ -561,6 +624,7 @@ mod tests {
                 port: 1234,
                 metadata: HashMap::from([("k".to_string(), "中文\"引号\"\n换行".to_string())]),
                 last_heartbeat_epoch: now,
+                draining: false,
             }],
         );
         let snapshot = RegistrySnapshot {
@@ -590,6 +654,7 @@ mod tests {
             port: 1,
             metadata: HashMap::new(),
             last_heartbeat_epoch: epoch,
+            draining: false,
         };
         // 无丢弃
         let mut fresh = BTreeMap::new();
@@ -668,6 +733,7 @@ mod tests {
                 port: 1,
                 metadata: HashMap::new(),
                 last_heartbeat_epoch: 0, // age ≈ 1.7e9 秒，远超进程运行时长
+                draining: false,
             }],
         );
         // TTL 取极大值使该实例通过 TTL 过滤（过滤在前，钳位在后）
@@ -743,5 +809,93 @@ mod tests {
         assert_eq!(after.healthy_instances, 0);
         assert_eq!(after.unhealthy_instances, 0);
         assert_eq!(after.expired_swept_total, 2);
+    }
+
+    /// set_draining 状态切换、幂等性、心跳保活不改 draining、指标与快照恢复保留 draining。
+    #[test]
+    fn set_draining_lifecycle_heartbeat_and_persistence() {
+        let reg = Registry::new(ttl(30));
+        let mut rx = reg.subscribe();
+        let v = reg.register("svc-drain", "10.0.0.1".into(), 9001, HashMap::new());
+        assert_eq!(v.status, "healthy");
+        assert!(v.healthy);
+        assert!(reg.take_dirty());
+        assert_eq!(reg.version(), 1);
+        assert_eq!(*rx.borrow_and_update(), 1);
+
+        // 未知服务 / 未知实例返回对应错误
+        assert!(matches!(
+            reg.set_draining("missing-svc", v.id, true),
+            Err(RegistryError::ServiceNotFound(_))
+        ));
+        assert!(matches!(
+            reg.set_draining("svc-drain", Uuid::new_v4(), true),
+            Err(RegistryError::InstanceNotFound { .. })
+        ));
+
+        // 切换为 draining：version +1、置 dirty、唤醒 watch、healthy=false
+        let drained = reg.set_draining("svc-drain", v.id, true).unwrap();
+        assert_eq!(drained.status, "draining");
+        assert!(!drained.healthy);
+        assert_eq!(reg.version(), 2);
+        assert!(reg.take_dirty());
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 2);
+        assert!(reg.list_instances("svc-drain", true).unwrap().is_empty());
+        let (_, watch_map) = reg.watch_snapshot();
+        assert!(!watch_map.contains_key("svc-drain"));
+        let stats = reg.metrics_stats();
+        assert_eq!(stats.healthy_instances, 0);
+        assert_eq!(stats.unhealthy_instances, 1);
+
+        // 重复置 draining：幂等，不递增版本、不置 dirty
+        let drained_again = reg.set_draining("svc-drain", v.id, true).unwrap();
+        assert_eq!(drained_again.status, "draining");
+        assert_eq!(reg.version(), 2);
+        assert!(!reg.take_dirty());
+
+        // draining 状态下发心跳：续约但保持 draining，不触发版本递增
+        reg.heartbeat("svc-drain", v.id).unwrap();
+        assert_eq!(reg.version(), 2);
+        let all = reg.list_instances("svc-drain", false).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, "draining");
+        assert!(!all[0].healthy);
+
+        // 快照导出并恢复：保留 draining=true
+        let snap = reg.snapshot();
+        assert!(snap.services["svc-drain"][0].draining);
+        let (restored, rstats) = Registry::restored(ttl(30), snap, now_epoch());
+        assert_eq!(rstats.instances, 1);
+        let r_all = restored.list_instances("svc-drain", false).unwrap();
+        assert_eq!(r_all[0].status, "draining");
+        assert!(!r_all[0].healthy);
+        assert!(restored
+            .list_instances("svc-drain", true)
+            .unwrap()
+            .is_empty());
+
+        // 切回 healthy：version +1 并重新进入健康列表
+        let back = restored.set_draining("svc-drain", v.id, false).unwrap();
+        assert_eq!(back.status, "healthy");
+        assert!(back.healthy);
+        assert_eq!(restored.version(), 1);
+        assert_eq!(restored.list_instances("svc-drain", true).unwrap().len(), 1);
+    }
+
+    /// draining 实例即使超过 TTL 后收到迟到心跳，也不会触发复活或清除 draining。
+    #[test]
+    fn heartbeat_does_not_revive_draining_instance_after_ttl() {
+        let reg = Registry::new(Duration::from_millis(20));
+        let v = reg.register("svc", "10.0.0.2".into(), 9002, HashMap::new());
+        reg.set_draining("svc", v.id, true).unwrap();
+        assert_eq!(reg.version(), 2);
+
+        sleep(Duration::from_millis(40));
+        reg.heartbeat("svc", v.id).unwrap();
+        assert_eq!(reg.version(), 2, "draining 实例心跳不应触发复活版本递增");
+        let all = reg.list_instances("svc", false).unwrap();
+        assert_eq!(all[0].status, "draining");
+        assert!(!all[0].healthy);
     }
 }

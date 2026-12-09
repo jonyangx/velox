@@ -23,7 +23,7 @@
 |----|------|
 | 入站 HTTP 反向代理（`/proxy/{service}/...`）：HTTP/1.1 常驻 + 明文 h2c（prior knowledge，h2 插件启用时逐连接协商）；入站 h1 终结属核心监听层，不随 h1 插件停用变化（ADR 0006/N5 口径） | 业务逻辑处理 |
 | 基于 velox-registry 的服务发现与本地快照缓存（默认 `watch` 长轮询实时感知，保留 `poll` 逃生门，005 / ADR 0008） | 服务注册数据的管理（那是 registry 的事） |
-| 负载均衡（默认轮询 `round_robin`，支持最少连接 `least_connections` 与平滑加权轮询 `weighted_round_robin`，005 / ADR 0008） | 复杂路由规则（灰度、标签路由留待后续演进） |
+| 负载均衡与元数据路由（005 / 010，ADR 0008 / 0013）：支持 `round_robin`、`least_connections`、`weighted_round_robin`，支持同区优先（`preferred_zone` + 跨区兜底回退）及请求头/声明式元数据灰度路由（支持 `velox-config` 热更新） | 跨宿主机的全局流量调度 |
 | 流量韧性保护（005 / ADR 0008）与动态策略热同步（008 / ADR 0011）：单机进程内服务级限流（QPS 令牌桶 + 最大并发）、服务级三态熔断、实例级异常摘除（含 Panic 阈值兜底）与幂等安全重试（含重试预算）；默认全关闭零回归，支持本地 TOML 按服务覆盖或订阅 `velox-config` watch 无停机热更新（坏配置隔离、删除回退本地基线） | 跨宿主机分布式配额/熔断状态同步；协议插件集合中心化下发（留待后续演进） |
 | 注册中心不可用时的只读降级 | 配置的存储与分发 |
 | 管理 API：路由表/实例表/watch 状态查询、插件清单与启停、保护态势查询与人工复位逃生门（`:8101`，支持 `[auth]` API Token 鉴权，`/healthz` 豁免，009 / ADR 0012） | 跨宿主机的全局流量调度 |
@@ -195,6 +195,7 @@ GET    /healthz                                              # 健康检查
 GET    /metrics                                              # Prometheus 0.0.4 运行指标（006 / ADR 0009）
 POST   /api/v1/registry/services/{name}/instances            # 注册 → instance_id
 PUT    /api/v1/registry/services/{name}/instances/{id}/heartbeat  # 心跳续约
+PUT    /api/v1/registry/services/{name}/instances/{id}/status     # 切换实例状态（draining / healthy，无损摘流，010 / ADR 0013）
 DELETE /api/v1/registry/services/{name}/instances/{id}       # 注销
 GET    /api/v1/registry/services                             # 服务名列表
 GET    /api/v1/registry/services/{name}/instances            # 实例列表（?healthy=true 过滤）

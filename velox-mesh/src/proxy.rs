@@ -10,7 +10,7 @@
 //! 失败隔离（§4.10）：插件同步调用 catch_unwind、异步 send 经 tokio::spawn 任务
 //! 边界，panic → 插件 Failed + `plugin_failed`，进程不退出（AC-10）。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,6 +25,7 @@ use uuid::Uuid;
 use velox_common::metrics::{status_class, MetricsRegistry};
 use velox_common::trace::{TraceContext, REQUEST_ID_HEADER, TRACEPARENT_HEADER};
 
+use crate::config::ServiceRoutingConfig;
 use crate::plugins::{OutboundPlan, RequestCtx, Transport};
 use crate::probe;
 use crate::protection::CbOutcome;
@@ -133,6 +134,82 @@ pub(crate) const PROBE_TRIGGER_VALUE: &str = "1";
 /// 染色关键字（FR-4/Q1）：日志行文本固定前缀，grep 手册稳定（检索统一 `grep -F`，
 /// 避免 `[` 被当正则字符组）。
 pub const PROBE_LOG_KEYWORD: &str = "[vx-probe]";
+
+// —— 元数据灰度与同区路由常量及标签解析（010 AC-2/AC-3）——
+
+/// 元数据灰度路由请求头：指定目标实例 `version` 标签。
+pub const ROUTE_VERSION_HEADER: &str = "x-velox-route-version";
+/// 元数据灰度路由请求头：指定目标实例 `zone` 标签。
+pub const ROUTE_ZONE_HEADER: &str = "x-velox-route-zone";
+/// 元数据灰度路由请求头：逗号分隔 `k=v` 标签匹配。
+pub const ROUTE_MATCH_HEADER: &str = "x-velox-route-match";
+
+/// 解析本请求的元数据路由目标标签集与无匹配回退开关（010 AC-3）：
+/// 1. 先按声明式 `svc_routing.rules` 顺序命中第一条 `(header, value)`（header 名大小写不敏感），合入其 `match_labels`；
+/// 2. 再合入显式请求头（优先级更高，覆写同名键）：`X-Velox-Route-Match` → `X-Velox-Route-Version`（`version`）→ `X-Velox-Route-Zone`（`zone`）；
+/// 3. `fallback_to_any` 取 `svc_routing.map_or(true, |r| r.fallback_to_any)`。
+pub(crate) fn resolve_route_labels(
+    headers: &HeaderMap,
+    svc_routing: Option<&ServiceRoutingConfig>,
+) -> (BTreeMap<String, String>, bool) {
+    let mut labels = BTreeMap::new();
+    let fallback_to_any = svc_routing.map_or(true, |r| r.fallback_to_any);
+
+    if let Some(routing) = svc_routing {
+        for rule in &routing.rules {
+            let expected_name = rule.header.trim();
+            let expected_val = rule.value.trim();
+            if expected_name.is_empty() || expected_val.is_empty() {
+                continue;
+            }
+            let Ok(header_name) = HeaderName::from_bytes(expected_name.as_bytes()) else {
+                continue;
+            };
+            let matched = headers
+                .get_all(&header_name)
+                .iter()
+                .any(|v| v.to_str().ok().is_some_and(|s| s.trim() == expected_val));
+            if matched {
+                for (k, v) in &rule.match_labels {
+                    labels.insert(k.clone(), v.clone());
+                }
+                break;
+            }
+        }
+    }
+
+    for raw in headers.get_all(ROUTE_MATCH_HEADER) {
+        if let Ok(text) = raw.to_str() {
+            for part in text.split(',') {
+                if let Some((k, v)) = part.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if !k.is_empty() && !v.is_empty() {
+                        labels.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(version) = headers
+        .get(ROUTE_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        labels.insert("version".to_string(), version.to_string());
+    }
+    if let Some(zone) = headers
+        .get(ROUTE_ZONE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        labels.insert("zone".to_string(), zone.to_string());
+    }
+
+    (labels, fallback_to_any)
+}
 
 /// 是否为探测请求：头存在且值精确等于触发值（HTTP 解析层已折叠首尾空白）。
 pub(crate) fn is_probe_request(headers: &HeaderMap) -> bool {
@@ -516,12 +593,63 @@ async fn execute_proxy(
     let mut last_response: Option<(Response, &'static str)> = None;
     let mut last_error: Option<(String, &'static str)> = None;
 
+    // 010 元数据灰度与同区优先路由上下文（一次短读锁取当前生效配置）
+    let (preferred_zone, svc_routing) = rt.protection.routing_context(service);
+    let (required_labels, fallback_to_any) = resolve_route_labels(headers, svc_routing.as_ref());
+
     for attempt in 0..=max_retries {
         let picked =
             rt.mesh
                 .discovery
                 .pick_with_policy(service, sp.lb_strategy, &excluded, |eps| {
-                    sp.filter_outliers(eps)
+                    let healthy = sp.filter_outliers(eps);
+                    if healthy.is_empty()
+                        || (required_labels.is_empty() && preferred_zone.is_empty())
+                    {
+                        return healthy;
+                    }
+                    rt.mesh.discovery.with_metadata(|meta_map| {
+                        let mut candidates = if required_labels.is_empty() {
+                            healthy
+                        } else {
+                            let matched: Vec<_> = healthy
+                                .iter()
+                                .filter(|ep| {
+                                    meta_map.get(&ep.instance_id).is_some_and(|m| {
+                                        required_labels
+                                            .iter()
+                                            .all(|(k, v)| m.get(k).is_some_and(|mv| mv == v))
+                                    })
+                                })
+                                .cloned()
+                                .collect();
+                            if !matched.is_empty() {
+                                matched
+                            } else if fallback_to_any {
+                                healthy
+                            } else {
+                                return Vec::new();
+                            }
+                        };
+
+                        if !preferred_zone.is_empty() && !required_labels.contains_key("zone") {
+                            let same_zone: Vec<_> = candidates
+                                .iter()
+                                .filter(|ep| {
+                                    meta_map
+                                        .get(&ep.instance_id)
+                                        .and_then(|m| m.get("zone"))
+                                        .is_some_and(|z| z.as_str() == preferred_zone.as_str())
+                                })
+                                .cloned()
+                                .collect();
+                            if !same_zone.is_empty() {
+                                candidates = same_zone;
+                            }
+                        }
+
+                        candidates
+                    })
                 });
         let Some((target, inst_guard)) = picked else {
             if attempt == 0 {
@@ -1144,5 +1272,86 @@ mod tests {
         assert!(out.contains_key("x-custom"));
         // D-5：新协议路径上探测头按普通头透传（不在 hop-by-hop 名单）
         assert!(out.contains_key(PROBE_HEADER));
+    }
+
+    // —— 010：元数据路由标签解析（声明式规则 + 显式请求头覆写 + fallback_to_any） ——
+
+    #[test]
+    fn resolve_route_labels_defaults_and_explicit_headers() {
+        let (labels, fallback) = resolve_route_labels(&HeaderMap::new(), None);
+        assert!(labels.is_empty());
+        assert!(fallback);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ROUTE_MATCH_HEADER,
+            HeaderValue::from_static(
+                " env = canary , invalid_seg , =empty_k , empty_v= , tier=beta ",
+            ),
+        );
+        headers.insert(ROUTE_VERSION_HEADER, HeaderValue::from_static(" v2 "));
+        headers.insert(ROUTE_ZONE_HEADER, HeaderValue::from_static("az-a"));
+
+        let (labels, fallback) = resolve_route_labels(&headers, None);
+        assert!(fallback);
+        assert_eq!(
+            labels,
+            BTreeMap::from([
+                ("env".to_string(), "canary".to_string()),
+                ("tier".to_string(), "beta".to_string()),
+                ("version".to_string(), "v2".to_string()),
+                ("zone".to_string(), "az-a".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn resolve_route_labels_declarative_first_match_and_explicit_override() {
+        use crate::config::HeaderRouteRule;
+
+        let svc_routing = ServiceRoutingConfig {
+            fallback_to_any: false,
+            rules: vec![
+                HeaderRouteRule {
+                    header: "X-Canary".to_string(),
+                    value: "true".to_string(),
+                    match_labels: BTreeMap::from([
+                        ("version".to_string(), "v2".to_string()),
+                        ("env".to_string(), "canary".to_string()),
+                    ]),
+                },
+                HeaderRouteRule {
+                    header: "x-canary".to_string(),
+                    value: "true".to_string(),
+                    match_labels: BTreeMap::from([("version".to_string(), "v3".to_string())]),
+                },
+            ],
+        };
+
+        // 命中第一条规则（头名大小写不敏感）
+        let mut h1 = HeaderMap::new();
+        h1.insert("x-canary", HeaderValue::from_static("true"));
+        let (labels1, fallback1) = resolve_route_labels(&h1, Some(&svc_routing));
+        assert!(!fallback1);
+        assert_eq!(
+            labels1,
+            BTreeMap::from([
+                ("env".to_string(), "canary".to_string()),
+                ("version".to_string(), "v2".to_string()),
+            ])
+        );
+
+        // 显式请求头优先级高于声明式规则，覆写同名键并保留非冲突键
+        let mut h2 = h1.clone();
+        h2.insert(ROUTE_VERSION_HEADER, HeaderValue::from_static("v4"));
+        let (labels2, fallback2) = resolve_route_labels(&h2, Some(&svc_routing));
+        assert!(!fallback2);
+        assert_eq!(
+            labels2,
+            BTreeMap::from([
+                ("env".to_string(), "canary".to_string()),
+                ("version".to_string(), "v4".to_string()),
+            ])
+        );
     }
 }

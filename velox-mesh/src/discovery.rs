@@ -150,6 +150,8 @@ pub struct Discovery {
     next: AtomicUsize,
     /// 实例权重表（`metadata["weight"]` 1..=100，缺省/非法记 1；保持 `Endpoint` 零字段变更）
     weights: RwLock<HashMap<Uuid, u32>>,
+    /// 实例元数据缓存（供同区优先与灰度路由筛选；保持 `Endpoint`/`Snapshot` 零字段变更，010）
+    metadata: RwLock<HashMap<Uuid, BTreeMap<String, String>>>,
     /// 实例在途计数 cell 映射（供 `least_connections` 读数与 `InflightGuard` 签发）
     inflight: RwLock<HashMap<Uuid, Arc<InflightCell>>>,
     /// Nginx Smooth WRR 每服务当前权重表
@@ -168,6 +170,7 @@ impl Discovery {
             snapshot: RwLock::new(Arc::new(Snapshot::default())),
             next: AtomicUsize::new(0),
             weights: RwLock::new(HashMap::new()),
+            metadata: RwLock::new(HashMap::new()),
             inflight: RwLock::new(HashMap::new()),
             wrr_states: Mutex::new(HashMap::new()),
             watch_status: RwLock::new(WatchStatus {
@@ -221,6 +224,38 @@ impl Discovery {
         *self.weights.write().unwrap_or_else(|e| e.into_inner()) = weights;
     }
 
+    /// 仅测试缝：直接注入实例元数据表（避免改动 `Endpoint` / `Snapshot` 公开字段，010）。
+    #[doc(hidden)]
+    pub fn set_instance_metadata(&self, metadata: HashMap<Uuid, BTreeMap<String, String>>) {
+        *self.metadata.write().unwrap_or_else(|e| e.into_inner()) = metadata;
+    }
+
+    /// 读取单个实例的元数据快照副本（010）。
+    pub fn instance_metadata(&self, instance_id: Uuid) -> Option<BTreeMap<String, String>> {
+        self.metadata
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance_id)
+            .cloned()
+    }
+
+    /// 读取全部活跃实例的元数据表副本（010）。
+    pub fn all_metadata(&self) -> HashMap<Uuid, BTreeMap<String, String>> {
+        self.metadata
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 在单次短读锁内访问实例元数据表，避免热路径逐实例加锁或整表克隆（010）。
+    pub fn with_metadata<R, F>(&self, f: F) -> R
+    where
+        F: FnOnce(&HashMap<Uuid, BTreeMap<String, String>>) -> R,
+    {
+        let guard = self.metadata.read().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
     /// 全量刷新快照；成功返回健康实例总数。
     ///
     /// 失败语义分两级：
@@ -255,6 +290,7 @@ impl Discovery {
 
         let mut map = BTreeMap::new();
         let mut weights = HashMap::new();
+        let mut metadata = HashMap::new();
         let mut total = 0usize;
         while let Some((service, instances)) = results.next().await {
             match instances {
@@ -264,6 +300,7 @@ impl Discovery {
                         .filter(|i| i.healthy)
                         .map(|i| {
                             weights.insert(i.id, parse_weight(&i.metadata));
+                            metadata.insert(i.id, i.metadata);
                             Endpoint {
                                 instance_id: i.id,
                                 address: i.address,
@@ -286,7 +323,7 @@ impl Discovery {
             }
         }
 
-        self.apply_snapshot(map, weights);
+        self.apply_snapshot(map, weights, metadata);
         {
             let mut st = self.watch_status.write().unwrap_or_else(|e| e.into_inner());
             st.last_contact_at = Some(Instant::now());
@@ -294,18 +331,24 @@ impl Discovery {
         Ok(total)
     }
 
-    /// 统一快照安装入口：替换 `snapshot` 与 `weights`、清理离线 `inflight`、触发 `snapshot_hook`。
-    fn apply_snapshot(&self, map: BTreeMap<String, Vec<Endpoint>>, weights: HashMap<Uuid, u32>) {
+    /// 统一快照安装入口：替换 `snapshot`、`weights` 与 `metadata`、清理离线状态、触发 `snapshot_hook`。
+    fn apply_snapshot(
+        &self,
+        map: BTreeMap<String, Vec<Endpoint>>,
+        weights: HashMap<Uuid, u32>,
+        metadata: HashMap<Uuid, BTreeMap<String, String>>,
+    ) {
         let snapshot = Arc::new(Snapshot {
             services: map,
             fetched_at: Some(Instant::now()),
         });
         *self.weights.write().unwrap_or_else(|e| e.into_inner()) = weights;
+        *self.metadata.write().unwrap_or_else(|e| e.into_inner()) = metadata;
         *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&snapshot);
         self.on_snapshot_installed(&snapshot);
     }
 
-    /// 快照替换后的收尾：清理离线实例的 `inflight` cell 与下线服务 WRR 状态，并触发外部钩子。
+    /// 快照替换后的收尾：清理离线实例的 `metadata`、`inflight` cell 与下线服务 WRR 状态，并触发外部钩子。
     fn on_snapshot_installed(&self, snapshot: &Snapshot) {
         let mut active_by_service: HashMap<String, HashSet<Uuid>> =
             HashMap::with_capacity(snapshot.services.len());
@@ -318,6 +361,11 @@ impl Discovery {
             }
             active_by_service.insert(service.clone(), ids);
         }
+
+        self.metadata
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| all_active.contains(id));
 
         self.inflight
             .write()
@@ -636,12 +684,14 @@ pub async fn run_watcher(
                 if last_index != Some(watch_resp.index) {
                     let mut map = BTreeMap::new();
                     let mut weights = HashMap::new();
+                    let mut metadata = HashMap::new();
                     for (service, instances) in watch_resp.services {
                         let endpoints: Vec<Endpoint> = instances
                             .into_iter()
                             .filter(|i| i.healthy)
                             .map(|i| {
                                 weights.insert(i.id, parse_weight(&i.metadata));
+                                metadata.insert(i.id, i.metadata);
                                 Endpoint {
                                     instance_id: i.id,
                                     address: i.address,
@@ -651,7 +701,7 @@ pub async fn run_watcher(
                             .collect();
                         map.insert(service, endpoints);
                     }
-                    discovery.apply_snapshot(map, weights);
+                    discovery.apply_snapshot(map, weights, metadata);
                     last_index = Some(watch_resp.index);
                     let mut st = discovery
                         .watch_status
@@ -1057,5 +1107,70 @@ mod tests {
         let recorded = hook_seen.lock().unwrap();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[1].get("svc"), Some(&HashSet::from([id_b])));
+    }
+
+    #[test]
+    fn metadata_cache_exposes_entries_and_cleans_offline_instances() {
+        let discovery = empty_discovery();
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+
+        discovery.install_snapshot(Arc::new(Snapshot {
+            services: BTreeMap::from([(
+                "svc".to_string(),
+                vec![
+                    Endpoint {
+                        instance_id: id_a,
+                        address: "10.0.0.1".to_string(),
+                        port: 9000,
+                    },
+                    Endpoint {
+                        instance_id: id_b,
+                        address: "10.0.0.2".to_string(),
+                        port: 9000,
+                    },
+                ],
+            )]),
+            fetched_at: Some(Instant::now()),
+        }));
+        discovery.set_instance_metadata(HashMap::from([
+            (
+                id_a,
+                BTreeMap::from([("zone".to_string(), "az-a".to_string())]),
+            ),
+            (
+                id_b,
+                BTreeMap::from([("zone".to_string(), "az-b".to_string())]),
+            ),
+        ]));
+
+        assert_eq!(
+            discovery
+                .instance_metadata(id_a)
+                .and_then(|m| m.get("zone").cloned()),
+            Some("az-a".to_string())
+        );
+        assert_eq!(discovery.all_metadata().len(), 2);
+
+        // 移除 id_a 后，on_snapshot_installed 应同步清理离线实例的 metadata
+        discovery.install_snapshot(Arc::new(Snapshot {
+            services: BTreeMap::from([(
+                "svc".to_string(),
+                vec![Endpoint {
+                    instance_id: id_b,
+                    address: "10.0.0.2".to_string(),
+                    port: 9000,
+                }],
+            )]),
+            fetched_at: Some(Instant::now()),
+        }));
+        assert!(discovery.instance_metadata(id_a).is_none());
+        assert_eq!(
+            discovery
+                .instance_metadata(id_b)
+                .and_then(|m| m.get("zone").cloned()),
+            Some("az-b".to_string())
+        );
+        assert_eq!(discovery.all_metadata().len(), 1);
     }
 }

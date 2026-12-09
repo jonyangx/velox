@@ -87,9 +87,11 @@ async fn run() -> anyhow::Result<()> {
     // 流量韧性保护管理器（005）+ 动态策略同步状态（008）+ 插件注册表（002）：
     // assemble_full 自动注册快照清理钩子至 discovery；
     // h3 等插件 start 失败 → Failed 带原因（进程仍启动，管理面可见，§4.9.1）
-    let protection = Arc::new(ProtectionManager::new(
+    let protection = Arc::new(ProtectionManager::with_routing(
         cfg.protection.clone(),
         cfg.load_balancer.strategy,
+        cfg.load_balancer.preferred_zone.clone(),
+        cfg.routing.clone(),
     ));
     let policy_sync = if cfg.config_center.enabled {
         PolicySyncTracker::enabled_initial()
@@ -200,6 +202,7 @@ async fn run() -> anyhow::Result<()> {
         discovery_mode = cfg.registry.discovery_mode.as_str(),
         poll_secs = cfg.registry.poll_secs,
         lb_strategy = ?cfg.load_balancer.strategy,
+        preferred_zone = %cfg.load_balancer.preferred_zone,
         config_center_enabled = cfg.config_center.enabled,
         admin_auth_enabled = cfg.auth.enabled,
         "velox-mesh started (per-host daemon)"

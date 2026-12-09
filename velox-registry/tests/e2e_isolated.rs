@@ -565,6 +565,7 @@ async fn r4_persistence_write_through_fault_recovery_and_escape_hatch() {
                     port: 9001,
                     metadata: HashMap::new(),
                     last_heartbeat_epoch: now,
+                    draining: false,
                 },
                 PersistedInstance {
                     id: expired_id,
@@ -572,6 +573,7 @@ async fn r4_persistence_write_through_fault_recovery_and_escape_hatch() {
                     port: 9002,
                     metadata: HashMap::new(),
                     last_heartbeat_epoch: now.saturating_sub(120),
+                    draining: false,
                 },
             ],
         )]),
@@ -1224,4 +1226,225 @@ async fn r7_api_token_auth_write_only_protect_reads_and_fail_fast() {
         stderr.contains("auth.tokens"),
         "fail-fast stderr 应包含 auth.tokens：{stderr}"
     );
+}
+
+// ============================================================================
+// R8：实例 DRAINING 无损摘流、Watch 唤醒、心跳保活与持久化恢复（TC-1.1）
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r8_instance_draining_watch_heartbeat_and_persistence() {
+    init_test_tracing();
+    let client = http_client();
+    let dir = TempDirGuard::new("velox-registry-e2e-r8").unwrap();
+    let store = Arc::new(SnapshotStore::open(dir.path()).unwrap());
+    let srv = spawn_in_process_registry(
+        Arc::new(Registry::new(Duration::from_secs(30))),
+        Some(Arc::clone(&store)),
+    )
+    .await;
+    let base = &srv.base_url;
+
+    // 1. 注册实例 → 初始 status="healthy", healthy=true
+    let reg_resp = client
+        .post(format!(
+            "{base}/api/v1/registry/services/drain-svc/instances"
+        ))
+        .json(&json!({
+            "address": "10.0.8.1",
+            "port": 9001,
+            "metadata": { "zone": "az-a", "version": "v1" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::OK);
+    let inst: Value = reg_resp.json().await.unwrap();
+    let id = inst["id"].as_str().unwrap().to_string();
+    assert_eq!(inst["status"], "healthy");
+    assert_eq!(inst["healthy"], true);
+
+    // 2. 挂起 watch，再调用 PUT .../status {"status":"draining"}
+    let cur_index = srv.registry.version();
+    let watch_handle = {
+        let c = client.clone();
+        let url = format!("{base}/api/v1/registry/watch?index={cur_index}&timeout_secs=10");
+        tokio::spawn(async move {
+            let resp = c.get(url).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<Value>().await.unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let started = Instant::now();
+    let drain_resp = client
+        .put(format!(
+            "{base}/api/v1/registry/services/drain-svc/instances/{id}/status"
+        ))
+        .json(&json!({ "status": "draining" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drain_resp.status(), StatusCode::OK);
+    let drained: Value = drain_resp.json().await.unwrap();
+    assert_eq!(drained["id"], id);
+    assert_eq!(drained["status"], "draining");
+    assert_eq!(drained["healthy"], false);
+
+    // watch 立即唤醒，且健康服务映射不再包含 drain-svc
+    let watch_json = tokio::time::timeout(Duration::from_secs(2), watch_handle)
+        .await
+        .expect("draining 切换应在 2s 内立即唤醒 watch")
+        .expect("watch task 失败");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "watch 唤醒耗时过长"
+    );
+    assert!(watch_json["index"].as_u64().unwrap() > cur_index);
+    assert!(
+        watch_json["services"].get("drain-svc").is_none(),
+        "draining 实例应从 watch 健康快照排除：{watch_json}"
+    );
+
+    // ?healthy=true 不含该实例；全量列表仍可见且 status="draining", healthy=false
+    let healthy_list: Vec<Value> = client
+        .get(format!(
+            "{base}/api/v1/registry/services/drain-svc/instances?healthy=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        healthy_list.is_empty(),
+        "?healthy=true 不应包含 draining 实例"
+    );
+
+    let full_list: Vec<Value> = client
+        .get(format!(
+            "{base}/api/v1/registry/services/drain-svc/instances"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full_list.len(), 1);
+    assert_eq!(full_list[0]["id"], id);
+    assert_eq!(full_list[0]["status"], "draining");
+    assert_eq!(full_list[0]["healthy"], false);
+
+    // 3. 发心跳 PUT .../heartbeat → 200 且全量列表仍为 status="draining", healthy=false
+    let hb_resp = client
+        .put(format!(
+            "{base}/api/v1/registry/services/drain-svc/instances/{id}/heartbeat"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hb_resp.status(), StatusCode::OK);
+    let after_hb: Vec<Value> = client
+        .get(format!(
+            "{base}/api/v1/registry/services/drain-svc/instances"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_hb.len(), 1);
+    assert_eq!(after_hb[0]["status"], "draining");
+    assert_eq!(after_hb[0]["healthy"], false);
+
+    // 4. 非法状态 {"status":"bogus"} → 400 invalid_parameter
+    let bad_resp = client
+        .put(format!(
+            "{base}/api/v1/registry/services/drain-svc/instances/{id}/status"
+        ))
+        .json(&json!({ "status": "bogus" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_body: Value = bad_resp.json().await.unwrap();
+    assert_eq!(bad_body["code"], "invalid_parameter");
+
+    // 5. 重开同一 data_dir 持久化快照恢复 → 实例仍存在且 status="draining", healthy=false
+    drop(srv);
+    drop(store);
+
+    let mut cfg = Config::default();
+    cfg.registry.heartbeat_ttl_secs = 30;
+    cfg.persistence.enabled = true;
+    cfg.persistence.data_dir = dir.path().display().to_string();
+    let boot = init_persistence(&cfg).unwrap();
+    assert_eq!(boot.restored_instances, 1);
+
+    let srv_restored = spawn_in_process_registry(boot.registry, boot.store).await;
+    let base2 = &srv_restored.base_url;
+
+    let restored_all: Vec<Value> = client
+        .get(format!(
+            "{base2}/api/v1/registry/services/drain-svc/instances"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored_all.len(), 1);
+    assert_eq!(restored_all[0]["id"], id);
+    assert_eq!(restored_all[0]["status"], "draining");
+    assert_eq!(restored_all[0]["healthy"], false);
+
+    let restored_healthy: Vec<Value> = client
+        .get(format!(
+            "{base2}/api/v1/registry/services/drain-svc/instances?healthy=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        restored_healthy.is_empty(),
+        "持久化恢复后 draining 实例仍不得出现在 ?healthy=true"
+    );
+
+    // 6. 调 PUT .../status {"status":"healthy"} → 恢复 status="healthy", healthy=true 并重现于 ?healthy=true
+    let undrain_resp = client
+        .put(format!(
+            "{base2}/api/v1/registry/services/drain-svc/instances/{id}/status"
+        ))
+        .json(&json!({ "status": "healthy" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undrain_resp.status(), StatusCode::OK);
+    let undrained: Value = undrain_resp.json().await.unwrap();
+    assert_eq!(undrained["id"], id);
+    assert_eq!(undrained["status"], "healthy");
+    assert_eq!(undrained["healthy"], true);
+
+    let recovered_healthy: Vec<Value> = client
+        .get(format!(
+            "{base2}/api/v1/registry/services/drain-svc/instances?healthy=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recovered_healthy.len(), 1);
+    assert_eq!(recovered_healthy[0]["id"], id);
+    assert_eq!(recovered_healthy[0]["status"], "healthy");
+    assert_eq!(recovered_healthy[0]["healthy"], true);
 }

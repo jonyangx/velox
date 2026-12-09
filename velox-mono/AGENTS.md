@@ -49,10 +49,10 @@ bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-830
 - 一次 PR 只做一件事；架构级改动先补 ADR（`docs/adr/`）再动代码；
 - **不提交**：运行数据（`logs/`、`data/`）、`docs/specs/_pipeline-state.md`（流水线自动维护）、`docs/brd/`（未跟踪内容，不触碰）。
 
-## 项目记忆（截至 2026-12-07，动态信息，过时请更新）
+## 项目记忆（截至 2026-12-09，动态信息，过时请更新）
 
-- **演进阶段**：v0.1 骨架 + v0.2 部分能力已落地（registry 持久化 + watch、config 并发限流 + SQLite 存储、全子系统日志轮转经 velox-common log 组件）；F4 已将 velox-log 重构为通用基础库 velox-common（log 降格为首个组件）。
-- **已完成 feature**（dev-pipeline 验收，工件在 `docs/specs/<slug>/`；2026-11-27 QA 批量复审后全部终态）：
+- **演进阶段**：v0.1 骨架 + v0.2 核心能力 + 微服务闭环演进（005–010，ADR 0008–0013，全程零新增外部 workspace 依赖）已落地：mesh 流量韧性保护（限流/熔断/异常摘除/安全重试/LC/Smooth WRR/Watch 发现）+ 全链路 Prometheus `/metrics` 与 W3C `traceparent` + config 长轮询 Watch/版本历史/一键回滚 + mesh 动态治理策略热同步 + 三件套统一 API Token 鉴权中间件 + registry `DRAINING` 无损上下线 + mesh 同区优先/元数据灰度路由 + 统一运维 CLI `scripts/veloxctl.sh`。
+- **已完成 feature**（工件在 `docs/specs/<slug>/`）：
   - F1 addlog（DONE）：velox-log 共享库 + 五个运行时二进制接入；
   - F2 registry-persistence-watch（CONDITIONAL-DONE，终态维持）：唯一结转遗留 = AC-13 register/deregister 写穿裁决交上游（有效测量比值 9.444/11.808>2，属写穿语义与端点阈值的需求侧张力，处置后 GATE3 复核）；
   - F3 instance-concurrency-limit（DONE）：C1/C2 闭合；
@@ -60,6 +60,7 @@ bash velox-demo/scripts/acceptance.sh        # 端到端验收（占用 8100-830
   - trace-stainings（DONE，2026-12-03，新流水线册 F1）：mesh 调用链路探测（`X-Velox-Trace-Probe: 1` 触发、probe.rs 四步模拟零上游请求、discovery 只读 peek、`[vx-probe]` 染色日志 + JSON 报告），首个 mesh 集成套件 11 例随迁 + acceptance.sh 4.7 探测 e2e 段，全量 167 测试绿；GATE3 一次通过，工件 HEAD `82b850b`。
   - F2 002-pluggable-protocols（DONE，2026-12-05，新流水线册 F2 ← BRD-004）：数据面多协议支持与协议插件化（h1 内置零回归 / h2 hyper-util trailers 保真 / h3 quinn 同端口+回退链 / A2A 1.0·MCP 2026-07-28 透明代理零 SDK；编译期注册+运行时状态机插件化，`[plugins]`/`[plugins.versions]` 声明-校验，管理面插件 API `:8101`）；GATE2 返工 1 轮（AC-11 版本半边）后 PASS，GATE3 PASS 无保留（T2 251/251、T3 e2e 41 ok/0 FAIL、4.10 全段 5/5）；ADR-0006 先行入库；工件 HEAD `774076e`。
   - F3 003-velox-client（DONE，2026-12-07，新流水线册 F3 ← BRD-005）：多语言客户端 SDK 子系统（`velox-client/` Rust 参考实现 + `clients/{go,java,typescript,python}/` 四语 SDK，行为一致平移 semantic-spec 冻结口径：registry 生命周期/发现快照降级/watch 四分支、config 轮询与限流 429、mesh 代理封装、统一错误契约 `{"code","message"}`）；demo provider/consumer 迁移复用客户端（净 -196 行，消解 lifecycle 重复）；`scripts/test.sh --clients` 门槛段（Python venv 守卫、go 缺失守卫跳过留痕+补验口径）；治理先行入库（subsystems 条目 + ADR-0007 + 宪章 v1.1.0 + AGENTS 双同步）；五语单测 492 例 + CONS 场景 + 四语 e2e；TA-E 常规轮不通过（6 项测试编排层缺陷 BUG-1~6）→ DA 修复 1 轮（修复预算 1/2）全闭合，复验/终验通过、GATE3 有条件通过（QA 独立复跑 Rust 280 绿 + acceptance.sh 41 ok；放行条件 QA-1~4 均不阻塞）；工件 HEAD `8f41f3c`（已合并 develop 并推送）。
+  - 005–010 微服务闭环演进（DONE，2026-12-08~09，ADR 0008–0013，零新增外部依赖）：005 mesh 流量韧性与 Watch 发现、006 全链路 Prometheus `/metrics` 与 W3C `traceparent`（沉淀至 `velox-common/{metrics,trace}`）、007 config 长轮询 Watch/持久化版本历史/一键回滚、008 mesh 动态治理策略热同步、009 三件套统一 API Token 鉴权中间件（`velox-common/auth` 常量时间比对 + 多 Token 平滑轮换 + 脱敏红线）、010 registry 实例 `DRAINING` 无损摘流 + mesh 同区优先/元数据灰度路由 + 统一运维 CLI `scripts/veloxctl.sh`；全仓四门槛 + 隔离 E2E + `acceptance.sh` 全绿。
 - **遗留修复流 demo-hygiene**（PASS 留痕）：QA-1/QA-2/BUG-A1 全闭合——demo-consumer `defaults_match_contract` flaky 已由 `434f0c1` env 清理夹具根治、验收脚本跨轮 registry 残留已由 `46e1a84` 修复。
 - **在途**：无。
 - **已知既有问题**：唯一结转未处置项 = F2 的 AC-13 register/deregister 写穿裁决（见上，交上游，处置后 GATE3 复核）；003 放行条件 QA-1~4 按责任工序跟踪闭合（QA-1 goenv shim 环境修复 `brew reinstall goenv && goenv rehash`、QA-2 S3 短 TTL 强断言口径、QA-3 NFR-3 严格线程计数、QA-4 002 mesh probe flaky 观察项），均不阻塞放行；另有 `velox-client` settings_and_retry 套件全仓并行首跑 1 例偶发失败（负载敏感，隔离+全仓复跑 4 连绿，观察项，复发则立 BUG）；其余已处置（`velox-config/src/limit.rs` 历史 rustfmt 工作树改动已随 e1a8738 远程合并消解；demo flaky 与验收脚本跨轮残留见 demo-hygiene 修复流，均已闭合）。

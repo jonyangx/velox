@@ -79,6 +79,20 @@ pub struct MockInstance {
     pub metadata: BTreeMap<String, String>,
     pub seconds_since_heartbeat: u64,
     pub healthy: bool,
+    #[serde(default)]
+    pub draining: bool,
+}
+
+#[derive(Serialize)]
+struct MockInstanceView<'a> {
+    id: &'a str,
+    service: &'a str,
+    address: &'a str,
+    port: u16,
+    metadata: &'a BTreeMap<String, String>,
+    seconds_since_heartbeat: u64,
+    healthy: bool,
+    status: &'static str,
 }
 
 impl MockInstance {
@@ -91,6 +105,30 @@ impl MockInstance {
             metadata: BTreeMap::new(),
             seconds_since_heartbeat: 0,
             healthy: true,
+            draining: false,
+        }
+    }
+
+    pub fn status(&self) -> &'static str {
+        if self.draining {
+            "draining"
+        } else if self.healthy {
+            "healthy"
+        } else {
+            "unhealthy"
+        }
+    }
+
+    fn as_view(&self) -> MockInstanceView<'_> {
+        MockInstanceView {
+            id: &self.id,
+            service: &self.service,
+            address: &self.address,
+            port: self.port,
+            metadata: &self.metadata,
+            seconds_since_heartbeat: self.seconds_since_heartbeat,
+            healthy: self.healthy && !self.draining,
+            status: self.status(),
         }
     }
 }
@@ -251,6 +289,10 @@ impl MockRegistryServer {
                 put(reg_heartbeat),
             )
             .route(
+                "/api/v1/registry/services/{name}/instances/{id}/status",
+                put(reg_set_status),
+            )
+            .route(
                 "/api/v1/registry/services/{name}/instances/{id}",
                 delete(reg_deregister),
             )
@@ -391,6 +433,7 @@ async fn reg_register(
                 metadata: req.metadata,
                 seconds_since_heartbeat: 0,
                 healthy: true,
+                draining: false,
             };
             g.services.entry(service).or_default().push(inst.clone());
             g.version += 1;
@@ -405,7 +448,10 @@ async fn reg_register(
             .into_response();
     }
     let _ = ctrl.version_tx.send(next_version);
-    (StatusCode::OK, Json(view)).into_response()
+    match view {
+        Some(inst) => (StatusCode::OK, Json(inst.as_view())).into_response(),
+        None => (StatusCode::OK, Json(Value::Null)).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -447,11 +493,16 @@ async fn reg_list_instances(
             .into_response();
     };
     let filtered: Vec<MockInstance> = if q.healthy.unwrap_or(false) {
-        list.iter().filter(|i| i.healthy).cloned().collect()
+        list.iter()
+            .filter(|i| i.healthy && !i.draining)
+            .cloned()
+            .collect()
     } else {
         list.clone()
     };
-    (StatusCode::OK, Json(filtered)).into_response()
+    drop(g);
+    let views: Vec<MockInstanceView<'_>> = filtered.iter().map(MockInstance::as_view).collect();
+    (StatusCode::OK, Json(views)).into_response()
 }
 
 async fn reg_heartbeat(
@@ -479,7 +530,7 @@ async fn reg_heartbeat(
     if let Some(list) = g.services.get_mut(&service) {
         if let Some(inst) = list.iter_mut().find(|i| i.id == id) {
             inst.seconds_since_heartbeat = 0;
-            inst.healthy = true;
+            inst.healthy = !inst.draining;
             return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
         }
     }
@@ -491,6 +542,95 @@ async fn reg_heartbeat(
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct RegSetStatusReq {
+    status: String,
+}
+
+async fn reg_set_status(
+    State(ctrl): State<Arc<MockRegistryControl>>,
+    Path((service, id)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    ctrl.record(&method, &uri, &headers, &body);
+    if let Some(err) = reg_check_fault(&ctrl).await {
+        return err;
+    }
+    let req: RegSetStatusReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "code": "invalid_parameter", "message": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let draining = match req.status.trim().to_ascii_lowercase().as_str() {
+        "draining" => true,
+        "healthy" => false,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "code": "invalid_parameter",
+                    "message": format!("status={}（仅支持 \"draining\" 或 \"healthy\"）", req.status)
+                })),
+            )
+                .into_response();
+        }
+    };
+    let outcome = {
+        let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.persist_failed {
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "persist_failed",
+                "mock persist failure".to_string(),
+            ))
+        } else {
+            match g.services.get_mut(&service) {
+                None => Err((
+                    StatusCode::NOT_FOUND,
+                    "service_not_found",
+                    format!("service '{service}' not found"),
+                )),
+                Some(list) => match list.iter_mut().find(|i| i.id == id) {
+                    None => Err((
+                        StatusCode::NOT_FOUND,
+                        "instance_not_found",
+                        format!("instance '{id}' not found in service '{service}'"),
+                    )),
+                    Some(inst) => {
+                        let changed = inst.draining != draining || inst.healthy != !draining;
+                        inst.draining = draining;
+                        inst.healthy = !draining;
+                        let updated = inst.clone();
+                        if changed {
+                            g.version += 1;
+                        }
+                        Ok((updated, changed, g.version))
+                    }
+                },
+            }
+        }
+    };
+    match outcome {
+        Ok((inst, changed, next_version)) => {
+            if changed {
+                ctrl.version_tx.send_replace(next_version);
+            }
+            (StatusCode::OK, Json(inst.as_view())).into_response()
+        }
+        Err((status, code, message)) => {
+            (status, Json(json!({ "code": code, "message": message }))).into_response()
+        }
+    }
 }
 
 async fn reg_deregister(
@@ -582,9 +722,13 @@ async fn reg_watch(
         (g.version, g.services.clone())
     };
     if q.index != Some(current_version) {
+        let views: BTreeMap<&String, Vec<MockInstanceView<'_>>> = current_services
+            .iter()
+            .map(|(k, list)| (k, list.iter().map(MockInstance::as_view).collect()))
+            .collect();
         return (
             StatusCode::OK,
-            Json(json!({ "index": current_version, "services": current_services })),
+            Json(json!({ "index": current_version, "services": views })),
         )
             .into_response();
     }
@@ -608,7 +752,15 @@ async fn reg_watch(
         let g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
         (g.version, g.services.clone())
     };
-    (StatusCode::OK, Json(json!({ "index": v, "services": s }))).into_response()
+    let views: BTreeMap<&String, Vec<MockInstanceView<'_>>> = s
+        .iter()
+        .map(|(k, list)| (k, list.iter().map(MockInstance::as_view).collect()))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "index": v, "services": views })),
+    )
+        .into_response()
 }
 
 // ============================================================================
